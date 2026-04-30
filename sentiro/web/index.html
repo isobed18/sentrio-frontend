@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SENTRİO — Otonom Haritalama Kontrol Paneli</title>
+
+    <!-- ROS2 Web Kütüphaneleri -->
+    <script src="https://cdn.jsdelivr.net/npm/eventemitter2@6.4.9/lib/eventemitter2.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/roslib@1.3.0/build/roslib.min.js"></script>
+
+    <style>
+        :root {
+            --bg-primary: #0a0e1a;
+            --bg-card: #111827;
+            --border: #1e293b;
+            --accent: #3b82f6;
+            --accent-glow: rgba(59, 130, 246, 0.3);
+            --success: #10b981;
+            --warning: #f59e0b;
+            --danger: #ef4444;
+            --text-primary: #f1f5f9;
+            --text-secondary: #94a3b8;
+        }
+
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Inter', 'Segoe UI', sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            min-height: 100vh;
+            overflow-x: hidden;
+        }
+
+        .header {
+            background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%);
+            border-bottom: 1px solid var(--border);
+            padding: 16px 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .header h1 {
+            font-size: 20px;
+            background: linear-gradient(90deg, #3b82f6, #8b5cf6);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            font-weight: 700;
+        }
+        .connection-badge {
+            padding: 6px 14px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 600;
+            display: flex; align-items: center; gap: 6px;
+        }
+        .badge-connected { background: rgba(16,185,129,0.15); color: var(--success); border: 1px solid rgba(16,185,129,0.3); }
+        .badge-disconnected { background: rgba(239,68,68,0.15); color: var(--danger); border: 1px solid rgba(239,68,68,0.3); }
+
+        .grid-layout {
+            display: grid;
+            grid-template-columns: 1fr 340px;
+            gap: 16px;
+            padding: 16px;
+            height: calc(100vh - 72px);
+        }
+
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+        }
+        .card-title {
+            font-size: 13px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: var(--text-secondary);
+            margin-bottom: 12px;
+            font-weight: 600;
+        }
+
+        /* Harita alanı */
+        .map-container {
+            position: relative;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        #mapCanvas {
+            background: #0d1117;
+            border-radius: 8px;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* Sidebar */
+        .sidebar {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            overflow-y: auto;
+        }
+
+        /* Durum göstergesi */
+        .state-indicator {
+            display: flex; align-items: center; gap: 10px;
+            padding: 12px; background: rgba(59,130,246,0.08);
+            border-radius: 8px; border: 1px solid rgba(59,130,246,0.2);
+        }
+        .state-dot {
+            width: 10px; height: 10px; border-radius: 50%;
+            background: var(--accent);
+            animation: pulse 2s infinite;
+        }
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.4; }
+        }
+        .state-label { font-size: 14px; font-weight: 600; }
+
+        /* IMU verileri */
+        .imu-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 8px;
+        }
+        .imu-item {
+            text-align: center;
+            padding: 8px;
+            background: rgba(255,255,255,0.03);
+            border-radius: 6px;
+        }
+        .imu-value {
+            font-size: 16px;
+            font-weight: 700;
+            font-family: 'Fira Code', monospace;
+        }
+        .imu-label {
+            font-size: 10px;
+            color: var(--text-secondary);
+            margin-top: 2px;
+        }
+
+        /* Kontrol butonları */
+        .btn-group { display: flex; gap: 8px; }
+        .btn {
+            flex: 1;
+            padding: 10px;
+            border: none;
+            border-radius: 8px;
+            font-weight: 600;
+            font-size: 13px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .btn-auto {
+            background: linear-gradient(135deg, #3b82f6, #2563eb);
+            color: white;
+        }
+        .btn-manual {
+            background: rgba(255,255,255,0.08);
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+        }
+        .btn:hover { transform: translateY(-1px); filter: brightness(1.1); }
+        .btn.active { box-shadow: 0 0 20px var(--accent-glow); }
+
+        /* Log alanı */
+        .log-area {
+            height: 120px;
+            overflow-y: auto;
+            font-family: 'Fira Code', monospace;
+            font-size: 11px;
+            padding: 8px;
+            background: rgba(0,0,0,0.3);
+            border-radius: 6px;
+            color: var(--text-secondary);
+        }
+        .log-line { padding: 2px 0; }
+        .log-info { color: var(--accent); }
+        .log-warn { color: var(--warning); }
+        .log-error { color: var(--danger); }
+
+        /* Scan verileri */
+        .scan-info {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+            font-size: 12px;
+        }
+        .scan-info-item {
+            display: flex; justify-content: space-between;
+            padding: 4px 8px;
+            background: rgba(255,255,255,0.03);
+            border-radius: 4px;
+        }
+        .scan-info-label { color: var(--text-secondary); }
+        .scan-info-value { font-weight: 600; font-family: monospace; }
+    </style>
+</head>
+<body>
+
+<div class="header">
+    <h1>🤖 SENTRİO — Otonom Haritalama</h1>
+    <div id="connectionBadge" class="connection-badge badge-disconnected">
+        <span>●</span> <span id="connText">Bağlantı Bekleniyor</span>
+    </div>
+</div>
+
+<div class="grid-layout">
+    <!-- Sol: Harita -->
+    <div class="card map-container">
+        <canvas id="mapCanvas"></canvas>
+    </div>
+
+    <!-- Sağ: Kontrol Paneli -->
+    <div class="sidebar">
+        <!-- Durum -->
+        <div class="card">
+            <div class="card-title">Robot Durumu</div>
+            <div class="state-indicator">
+                <div class="state-dot" id="stateDot"></div>
+                <span class="state-label" id="stateLabel">Bekleniyor...</span>
+            </div>
+        </div>
+
+        <!-- Kontrol -->
+        <div class="card">
+            <div class="card-title">Mod Kontrolü</div>
+            <div class="btn-group">
+                <button class="btn btn-auto active" id="btnAuto" onclick="setMode('AUTO')">🚀 OTONOMİK</button>
+                <button class="btn btn-manual" id="btnManual" onclick="setMode('MANUAL')">🎮 MANUEL</button>
+            </div>
+        </div>
+
+        <!-- Donanım Testleri -->
+        <div class="card">
+            <div class="card-title">Donanım Testleri</div>
+            <div class="btn-group" style="margin-bottom: 8px;">
+                <button class="btn btn-manual" onclick="testLidar()">Lidar Tarama (Aç/Kapat)</button>
+            </div>
+            <div class="btn-group">
+                <button class="btn btn-manual" onclick="testMotor('forward')">⬆️ İleri</button>
+                <button class="btn btn-manual" onclick="testMotor('spin')">🔄 Dönüş</button>
+                <button class="btn btn-manual" style="background: rgba(239,68,68,0.2)" onclick="testMotor('stop')">⏹️ Dur</button>
+            </div>
+        </div>
+
+        <!-- IMU -->
+        <div class="card">
+            <div class="card-title">IMU Verisi</div>
+            <div class="imu-grid">
+                <div class="imu-item">
+                    <div class="imu-value" id="imuGx">0.00</div>
+                    <div class="imu-label">Gyro X</div>
+                </div>
+                <div class="imu-item">
+                    <div class="imu-value" id="imuGy">0.00</div>
+                    <div class="imu-label">Gyro Y</div>
+                </div>
+                <div class="imu-item">
+                    <div class="imu-value" id="imuGz">0.00</div>
+                    <div class="imu-label">Gyro Z</div>
+                </div>
+                <div class="imu-item">
+                    <div class="imu-value" id="imuAx">0.00</div>
+                    <div class="imu-label">Acc X</div>
+                </div>
+                <div class="imu-item">
+                    <div class="imu-value" id="imuAy">0.00</div>
+                    <div class="imu-label">Acc Y</div>
+                </div>
+                <div class="imu-item">
+                    <div class="imu-value" id="imuAz">0.00</div>
+                    <div class="imu-label">Acc Z</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Scan Bilgisi -->
+        <div class="card">
+            <div class="card-title">Tarama Bilgisi</div>
+            <div class="scan-info">
+                <div class="scan-info-item">
+                    <span class="scan-info-label">Tarama #</span>
+                    <span class="scan-info-value" id="scanCount">0</span>
+                </div>
+                <div class="scan-info-item">
+                    <span class="scan-info-label">Frontier</span>
+                    <span class="scan-info-value" id="frontierCount">-</span>
+                </div>
+                <div class="scan-info-item">
+                    <span class="scan-info-label">Konum X</span>
+                    <span class="scan-info-value" id="posX">0.00</span>
+                </div>
+                <div class="scan-info-item">
+                    <span class="scan-info-label">Konum Y</span>
+                    <span class="scan-info-value" id="posY">0.00</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Log -->
+        <div class="card" style="flex:1; min-height:0;">
+            <div class="card-title">Sistem Logları</div>
+            <div class="log-area" id="logArea"></div>
+        </div>
+    </div>
+</div>
+
+<script>
+    // ═════════════════════════════════════════════════════════════════════
+    // ROS2 Bağlantısı (rosbridge)
+    // ═════════════════════════════════════════════════════════════════════
+    const ros = new ROSLIB.Ros({ url: 'ws://localhost:9090' });
+
+    ros.on('connection', () => {
+        document.getElementById('connectionBadge').className = 'connection-badge badge-connected';
+        document.getElementById('connText').textContent = 'Bağlandı';
+        addLog('ROS2 Bridge bağlantısı kuruldu.', 'info');
+    });
+    ros.on('error', (err) => {
+        document.getElementById('connectionBadge').className = 'connection-badge badge-disconnected';
+        document.getElementById('connText').textContent = 'Hata';
+        addLog('Bağlantı hatası: ' + err, 'error');
+    });
+    ros.on('close', () => {
+        document.getElementById('connectionBadge').className = 'connection-badge badge-disconnected';
+        document.getElementById('connText').textContent = 'Bağlantı Kesildi';
+        addLog('Bağlantı kapatıldı. Yeniden deneniyor...', 'warn');
+        setTimeout(() => ros.connect('ws://localhost:9090'), 3000);
+    });
+
+    // ═════════════════════════════════════════════════════════════════════
+    // Topic Abonelikleri
+    // ═════════════════════════════════════════════════════════════════════
+
+    // Harita
+    const mapTopic = new ROSLIB.Topic({ ros, name: '/map', messageType: 'nav_msgs/OccupancyGrid' });
+    let mapData = null;
+    mapTopic.subscribe((msg) => {
+        mapData = msg;
+        drawMap();
+    });
+
+    // IMU
+    const imuTopic = new ROSLIB.Topic({ ros, name: '/imu/data_raw', messageType: 'sensor_msgs/Imu', throttle_rate: 200 });
+    imuTopic.subscribe((msg) => {
+        document.getElementById('imuGx').textContent = msg.angular_velocity.x.toFixed(2);
+        document.getElementById('imuGy').textContent = msg.angular_velocity.y.toFixed(2);
+        document.getElementById('imuGz').textContent = msg.angular_velocity.z.toFixed(2);
+        document.getElementById('imuAx').textContent = msg.linear_acceleration.x.toFixed(2);
+        document.getElementById('imuAy').textContent = msg.linear_acceleration.y.toFixed(2);
+        document.getElementById('imuAz').textContent = msg.linear_acceleration.z.toFixed(2);
+    });
+
+    // Navigator durumu
+    const stateTopic = new ROSLIB.Topic({ ros, name: '/navigator_state', messageType: 'std_msgs/String' });
+    stateTopic.subscribe((msg) => {
+        try {
+            const data = JSON.parse(msg.data);
+            document.getElementById('stateLabel').textContent = data.state;
+            document.getElementById('scanCount').textContent = data.scan_count;
+            document.getElementById('posX').textContent = data.robot_x.toFixed(2);
+            document.getElementById('posY').textContent = data.robot_y.toFixed(2);
+
+            const dot = document.getElementById('stateDot');
+            if (data.state === 'SCANNING') dot.style.background = '#3b82f6';
+            else if (data.state === 'MOVING') dot.style.background = '#10b981';
+            else if (data.state === 'MAPPING_COMPLETE') dot.style.background = '#f59e0b';
+            else dot.style.background = '#8b5cf6';
+        } catch(e) {}
+    });
+
+    // ═════════════════════════════════════════════════════════════════════
+    // Harita Çizimi
+    // ═════════════════════════════════════════════════════════════════════
+    const canvas = document.getElementById('mapCanvas');
+    const ctx = canvas.getContext('2d');
+
+    function drawMap() {
+        if (!mapData) return;
+
+        const w = mapData.info.width;
+        const h = mapData.info.height;
+        canvas.width = w;
+        canvas.height = h;
+
+        const imgData = ctx.createImageData(w, h);
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                const idx = (h - 1 - y) * w + x; // Y ters
+                const val = mapData.data[idx];
+                const px = (y * w + x) * 4;
+
+                if (val === -1) {
+                    // Bilinmeyen: koyu gri
+                    imgData.data[px] = 30;
+                    imgData.data[px+1] = 30;
+                    imgData.data[px+2] = 40;
+                } else if (val === 0) {
+                    // Boş: açık
+                    imgData.data[px] = 200;
+                    imgData.data[px+1] = 210;
+                    imgData.data[px+2] = 220;
+                } else {
+                    // Dolu: engel rengi
+                    imgData.data[px] = 59;
+                    imgData.data[px+1] = 130;
+                    imgData.data[px+2] = 246;
+                }
+                imgData.data[px+3] = 255;
+            }
+        }
+        ctx.putImageData(imgData, 0, 0);
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // Mod Kontrolü
+    // ═════════════════════════════════════════════════════════════════════
+    const modePub = new ROSLIB.Topic({ ros, name: '/mode', messageType: 'std_msgs/String' });
+
+    function setMode(mode) {
+        modePub.publish(new ROSLIB.Message({ data: mode }));
+        document.getElementById('btnAuto').classList.toggle('active', mode === 'AUTO');
+        document.getElementById('btnManual').classList.toggle('active', mode === 'MANUAL');
+        addLog('Mod değiştirildi: ' + mode, 'info');
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // Donanım Test Kontrolleri
+    // ═════════════════════════════════════════════════════════════════════
+    const scanCtrlPub = new ROSLIB.Topic({ ros, name: '/scan_control', messageType: 'std_msgs/Bool' });
+    const cmdVelPub = new ROSLIB.Topic({ ros, name: '/cmd_vel', messageType: 'geometry_msgs/Twist' });
+
+    let lidarState = false;
+    function testLidar() {
+        lidarState = !lidarState;
+        scanCtrlPub.publish(new ROSLIB.Message({ data: lidarState }));
+        addLog('Lidar testi: ' + (lidarState ? 'BAŞLADI' : 'DURDU'), 'warn');
+    }
+
+    function testMotor(type) {
+        let linear = 0.0, angular = 0.0;
+        if (type === 'forward') linear = 0.2;
+        if (type === 'spin') angular = 1.0;
+        
+        const twist = new ROSLIB.Message({
+            linear: { x: linear, y: 0.0, z: 0.0 },
+            angular: { x: 0.0, y: 0.0, z: angular }
+        });
+        cmdVelPub.publish(twist);
+        addLog('Motor testi: ' + type, 'warn');
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // Log
+    // ═════════════════════════════════════════════════════════════════════
+    function addLog(msg, type='info') {
+        const area = document.getElementById('logArea');
+        const time = new Date().toLocaleTimeString('tr-TR');
+        area.innerHTML += `<div class="log-line log-${type}">[${time}] ${msg}</div>`;
+        area.scrollTop = area.scrollHeight;
+        // Max 100 satır
+        const lines = area.querySelectorAll('.log-line');
+        if (lines.length > 100) lines[0].remove();
+    }
+
+    // Sayfa yüklendiğinde
+    addLog('SENTRİO Dashboard yüklendi.', 'info');
+    addLog('ROS2 Bridge bağlantısı bekleniyor... (ws://localhost:9090)', 'warn');
+</script>
+</body>
+</html>

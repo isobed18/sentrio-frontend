@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.5)
+project(sentrio_cartographer)
+
+find_package(ament_cmake REQUIRED)
+
+# Config ve launch dosyalarını paylaşılan dizine kur
+install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/config)
+install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch)
+install(PROGRAMS scripts/navigator.py DESTINATION lib/${PROJECT_NAME})
+
+ament_package()
