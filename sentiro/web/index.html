@@ -288,31 +288,12 @@ let lastRobotMode = "ONLINE";
 // Subscriptions
 mapTopic.subscribe((msg) => { mapData = msg; drawMap(); });
 
-// Robot konumu MAP frame'den (Cartographer SLAM cikarsi). /odom kullanmiyoruz
-// cunku /odom spawn-relative (sim ground truth) ve harita ile uyumsuz.
-// TFClient map -> base_footprint dinler ve robot gercekte haritada nerede
-// gorunuyorsa orada robot isareti cizilir.
-const tfClient = new ROSLIB.TFClient({
-    ros: ros,
-    fixedFrame: 'map',
-    angularThres: 0.005,
-    transThres: 0.005,
-    rate: 20.0
-});
-tfClient.subscribe('base_footprint', (tf) => {
-    robotPose.x = tf.translation.x;
-    robotPose.y = tf.translation.y;
-    const q = tf.rotation;
-    robotPose.yaw = Math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z));
-    document.getElementById('posX').textContent   = (robotPose.x*1000).toFixed(0) + ' mm';
-    document.getElementById('posY').textContent   = (robotPose.y*1000).toFixed(0) + ' mm';
-    document.getElementById('posYaw').textContent = (robotPose.yaw * 180 / Math.PI).toFixed(1) + '°';
-    drawMap();
-});
-
-// /odom hala dinleniyor — debug icin (SADECE bilgilendirme amacli, robot
-// pozu olarak kullanmiyoruz)
-odomTopic.subscribe((msg) => { /* debug only */ });
+// Robot konumu navigator_state JSON'dan okunur. Navigator MAP frame'inde
+// (Cartographer TF'inden) okuduğu pose'u zaten yayınlıyor — UI'da ayrıca
+// TFClient kullanmaktansa SINGLE SOURCE OF TRUTH.
+// /odom kullanmiyoruz cunku spawn-relative (sim ground truth) ve harita
+// frame ile uyumsuz.
+// /odom subscriber tamamen kaldirildi.
 
 imuTopic.subscribe((msg) => {
     document.getElementById('imuGx').textContent = msg.angular_velocity.x.toFixed(2);
@@ -328,6 +309,16 @@ navStateTopic.subscribe((msg) => {
         const d = JSON.parse(msg.data);
         document.getElementById('stateLabel').textContent = d.state;
         document.getElementById('scanCount').textContent  = d.scan_count;
+        // Robot konumu burada — Navigator MAP frame'de (Cartographer TF) okur
+        if (typeof d.robot_x === 'number') {
+            robotPose.x = d.robot_x;
+            robotPose.y = d.robot_y;
+            robotPose.yaw = d.robot_yaw;
+            document.getElementById('posX').textContent   = (d.robot_x*1000).toFixed(0) + ' mm';
+            document.getElementById('posY').textContent   = (d.robot_y*1000).toFixed(0) + ' mm';
+            document.getElementById('posYaw').textContent = (d.robot_yaw * 180 / Math.PI).toFixed(1) + '°';
+            drawMap();
+        }
         const dot = document.getElementById('stateDot');
         if      (d.state === 'SCANNING')           dot.style.background = '#3b82f6';
         else if (d.state === 'MOVING')             dot.style.background = '#10b981';
@@ -335,7 +326,6 @@ navStateTopic.subscribe((msg) => {
         else if (d.state === 'MAPPING_COMPLETE')   dot.style.background = '#10b981';
         else                                       dot.style.background = '#8b5cf6';
         if (!d.has_goal && goalPoint) {
-            // Hedef ulaşıldı veya temizlendi
             goalPoint = null;
             document.getElementById('goalX').textContent = '-';
             document.getElementById('goalY').textContent = '-';

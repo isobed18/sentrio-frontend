@@ -57,18 +57,18 @@ class OnlineNavigator(Node):
 
     # Hareket parametreleri
     SCAN_DURATION       = 8.0
-    COLLISION_DISTANCE  = 0.22      # range_min(0.15) + 7cm tampon, sim self-occlusion'a karsi sikistirildi
+    COLLISION_DISTANCE  = 0.40      # 40cm — lidar 2.5m menzilinde keske erken ezgel-anla, robot DURDUR
     COLLISION_MIN_VALID = 0.20      # bu altindaki okumalar lidar self-occlusion sayilir
-    DRIVE_SPEED         = 0.13
+    DRIVE_SPEED         = 0.10      # daha yavas (engel goren navigator daha hizli karar versin)
     TURN_SPEED          = 0.5
-    GOAL_TOLERANCE      = 0.18
-    FINAL_GOAL_TOLERANCE = 0.25
+    GOAL_TOLERANCE      = 0.20
+    FINAL_GOAL_TOLERANCE = 0.30
     NO_FRONTIER_STREAK  = 10
-    ROBOT_RADIUS_CELLS  = 5         # 25mm/cell × 5 = 125 mm sismis (chassis ~90mm yarcap + safety)
+    ROBOT_RADIUS_CELLS  = 8         # 25mm × 8 = 200 mm sismis engel (chassis 90mm + cevreyi koru)
     OCCUPANCY_BLOCKED_THR = 30
     MAX_ACCEL_V         = 0.3
     MAX_ACCEL_W         = 1.0
-    REPLAN_COOLDOWN_S   = 1.5
+    REPLAN_COOLDOWN_S   = 1.0       # collision sonrasi hizla replan, harita guncellenmis olur
 
     def __init__(self):
         super().__init__('sentrio_online_navigator')
