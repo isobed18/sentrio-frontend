@@ -2,22 +2,33 @@
 SENTRIO Gazebo Harmonic simulation launch.
 
 Komponentler:
-  1. gz sim   — Gazebo Harmonic + dünya + diff drive robot
-  2. ros_gz_bridge — gz <-> ROS 2 topic eşleme
-  3. robot_state_publisher — URDF -> /tf
-  4. cartographer_ros + occupancy_grid_node — SLAM
-  5. rosbridge_websocket — Web UI bağlantısı (ws://localhost:9090)
-  6. (opsiyonel) navigator.py — frontier exploration
+  • gz sim                         — Gazebo Harmonic dünyası + diff-drive robot
+  • robot_state_publisher          — URDF -> /tf
+  • ros_gz_bridge                  — gz <-> ROS 2 topic eşleme
+  • static TF                      — base_link -> laser_frame, imu_link
+  • cartographer + occupancy_grid  — SLAM
+  • rosbridge_websocket            — Web UI (ws://localhost:9090)
+  • online_navigator.py            — PC bağlı mod: frontier + A* + goal_pose
+  • offline_wander.py              — PC kopuk mod: VFH-lite wander
 
-Kullanım:
-  ros2 launch sentrio_sim sim.launch.py            # gui açık, navigator pasif
-  ros2 launch sentrio_sim sim.launch.py headless:=true   # gui kapalı (server only)
-  ros2 launch sentrio_sim sim.launch.py navigator:=true  # frontier exploration aç
+Modlar (mode arg):
+  mode:=online    →  Online navigator çalışır (varsayılan)
+  mode:=offline   →  Offline wander çalışır (PC bağlı kopukmuş gibi davranış)
+  mode:=manual    →  Hiç otonomi yok, sadece sim+SLAM (cmd_vel'i UI gönderir)
+
+Diğer argümanlar:
+  headless:=true  →  GUI kapalı (server only)
+  x, y, yaw       →  Robot başlangıç pozu (varsayılan 0,0,0)
+
+Örnek:
+  ros2 launch sentrio_sim sim.launch.py mode:=online headless:=false
+  ros2 launch sentrio_sim sim.launch.py mode:=offline
+  ros2 launch sentrio_sim sim.launch.py mode:=manual
 """
 import os
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, SetEnvironmentVariable
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, LaunchConfigurationEquals
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, Command
 from launch_ros.actions import Node
@@ -35,55 +46,58 @@ def generate_launch_description():
     bridge_cfg = os.path.join(pkg_sim, 'config', 'bridge.yaml')
     carto_cfg  = os.path.join(pkg_carto, 'config')
 
-    headless   = LaunchConfiguration('headless')
-    use_navigator = LaunchConfiguration('navigator')
-    spawn_x = LaunchConfiguration('x')
-    spawn_y = LaunchConfiguration('y')
+    headless  = LaunchConfiguration('headless')
+    mode      = LaunchConfiguration('mode')
+    spawn_x   = LaunchConfiguration('x')
+    spawn_y   = LaunchConfiguration('y')
     spawn_yaw = LaunchConfiguration('yaw')
 
     declare_args = [
         DeclareLaunchArgument('headless', default_value='false',
                               description='Set true to run gz sim without GUI'),
-        DeclareLaunchArgument('navigator', default_value='false',
-                              description='Run sentrio_cartographer navigator.py'),
-        DeclareLaunchArgument('x', default_value='0.0'),
-        DeclareLaunchArgument('y', default_value='0.0'),
+        DeclareLaunchArgument('mode', default_value='online',
+                              description='online | offline | manual'),
+        DeclareLaunchArgument('x',   default_value='0.0'),
+        DeclareLaunchArgument('y',   default_value='0.0'),
         DeclareLaunchArgument('yaw', default_value='0.0'),
     ]
 
-    # ── 1. gz sim
-    gz_sim = IncludeLaunchDescription(
+    # ── 1. gz sim ─────────────────────────────────────────────────────
+    gz_args_normal = ['-r ', '-v 3 ', world_file, ' --render-engine ogre2']
+    gz_args_headless = ['-r ', '-s ', '-v 3 ', world_file, ' --render-engine ogre2']
+
+    gz_sim_normal = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
-            os.path.join(pkg_ros_gz_sim, 'launch', 'gz_sim.launch.py')
-        ),
+            os.path.join(pkg_ros_gz_sim, 'launch', 'gz_sim.launch.py')),
         launch_arguments={
-            'gz_args': ['-r ', '-v 3 ', world_file, ' ',
-                        '--render-engine ogre2'],
+            'gz_args': gz_args_normal,
             'on_exit_shutdown': 'true',
         }.items(),
+        condition=LaunchConfigurationEquals('headless', 'false'),
+    )
+    gz_sim_headless = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(pkg_ros_gz_sim, 'launch', 'gz_sim.launch.py')),
+        launch_arguments={
+            'gz_args': gz_args_headless,
+            'on_exit_shutdown': 'true',
+        }.items(),
+        condition=LaunchConfigurationEquals('headless', 'true'),
     )
 
-    # ── 2. robot_state_publisher (xacro -> robot_description)
-    robot_description = ParameterValue(
-        Command(['xacro ', urdf_xacro]),
-        value_type=str
-    )
+    # ── 2. robot_state_publisher ──────────────────────────────────────
+    robot_description = ParameterValue(Command(['xacro ', urdf_xacro]), value_type=str)
     rsp = Node(
         package='robot_state_publisher',
         executable='robot_state_publisher',
         name='robot_state_publisher',
         output='screen',
-        parameters=[{
-            'use_sim_time': True,
-            'robot_description': robot_description,
-        }],
+        parameters=[{'use_sim_time': True, 'robot_description': robot_description}],
     )
 
-    # ── 3. Robot'u dünyaya spawn et
+    # ── 3. Robot spawn ────────────────────────────────────────────────
     spawn_robot = Node(
-        package='ros_gz_sim',
-        executable='create',
-        name='spawn_sentrio',
+        package='ros_gz_sim', executable='create', name='spawn_sentrio',
         output='screen',
         arguments=[
             '-name', 'sentrio',
@@ -93,87 +107,70 @@ def generate_launch_description():
         ],
     )
 
-    # ── 4. ros_gz_bridge
+    # ── 4. ros_gz_bridge ──────────────────────────────────────────────
     bridge = Node(
-        package='ros_gz_bridge',
-        executable='parameter_bridge',
-        name='ros_gz_bridge',
+        package='ros_gz_bridge', executable='parameter_bridge', name='ros_gz_bridge',
         output='screen',
-        parameters=[{
-            'use_sim_time': True,
-            'config_file': bridge_cfg,
-        }],
+        parameters=[{'use_sim_time': True, 'config_file': bridge_cfg}],
     )
 
-    # ── 5. Static TF: base_link -> laser_frame, base_link -> imu_link
-    #    Gazebo sensor frame'leri "<robot>/base_link/laser_frame" gibi geliyor;
-    #    Cartographer'in beklediği "laser_frame" / "imu_link" frame'lerine
-    #    statik bir bridge layer kuruyoruz.
+    # ── 5. Static TF ──────────────────────────────────────────────────
     tf_laser = Node(
-        package='tf2_ros',
-        executable='static_transform_publisher',
-        name='base_to_laser',
+        package='tf2_ros', executable='static_transform_publisher', name='base_to_laser',
         arguments=['--x', '0.04', '--y', '0', '--z', '0.041',
                    '--frame-id', 'base_link', '--child-frame-id', 'laser_frame'],
         parameters=[{'use_sim_time': True}],
     )
     tf_imu = Node(
-        package='tf2_ros',
-        executable='static_transform_publisher',
-        name='base_to_imu',
+        package='tf2_ros', executable='static_transform_publisher', name='base_to_imu',
         arguments=['--x', '0.0', '--y', '0', '--z', '0.035',
                    '--frame-id', 'base_link', '--child-frame-id', 'imu_link'],
         parameters=[{'use_sim_time': True}],
     )
 
-    # ── 6. Cartographer (gerçek sistemle aynı config)
+    # ── 6. Cartographer + occupancy grid ──────────────────────────────
     cartographer = Node(
-        package='cartographer_ros',
-        executable='cartographer_node',
-        name='cartographer_node',
+        package='cartographer_ros', executable='cartographer_node', name='cartographer_node',
         output='screen',
         parameters=[{'use_sim_time': True}],
-        arguments=[
-            '-configuration_directory', carto_cfg,
-            '-configuration_basename', 'sentrio.lua',
-        ],
-        remappings=[
-            ('scan', '/scan'),
-            ('imu', '/imu/data_raw'),
-        ],
+        arguments=['-configuration_directory', carto_cfg,
+                   '-configuration_basename', 'sentrio.lua'],
+        remappings=[('scan', '/scan'), ('imu', '/imu/data_raw')],
     )
     occupancy_grid = Node(
-        package='cartographer_ros',
-        executable='cartographer_occupancy_grid_node',
-        name='occupancy_grid_node',
-        output='screen',
+        package='cartographer_ros', executable='cartographer_occupancy_grid_node',
+        name='occupancy_grid_node', output='screen',
         parameters=[{'use_sim_time': True}],
         arguments=['-resolution', '0.05', '-publish_period_sec', '1.0'],
     )
 
-    # ── 7. Rosbridge (web UI ws://localhost:9090)
+    # ── 7. Rosbridge ──────────────────────────────────────────────────
     rosbridge = ExecuteProcess(
         cmd=['ros2', 'launch', 'rosbridge_server', 'rosbridge_websocket_launch.xml'],
         output='screen',
     )
 
-    # ── 8. Navigator (opsiyonel)
-    navigator = Node(
-        package='sentrio_cartographer',
-        executable='navigator.py',
-        name='sentrio_navigator',
-        output='screen',
+    # ── 8. Otonomi düğümleri (mode'a göre koşullu) ─────────────────────
+    online_nav = Node(
+        package='sentrio_cartographer', executable='online_navigator.py',
+        name='sentrio_online_navigator', output='screen',
         parameters=[{'use_sim_time': True}],
-        condition=IfCondition(use_navigator),
+        condition=LaunchConfigurationEquals('mode', 'online'),
     )
 
-    # ÖNEMLİ: Jazzy'de cartographer_ros ve rosbridge_msgs binary'lerinin fastcdr 2.2.5 ile
-    # ABI uyumsuzluğu sorunu var (undefined symbol _ZN8eprosima7fastcdr3Cdr9serializeEj).
-    # CycloneDDS RMW kullanarak bu sorunu by-pass ediyoruz.
+    offline_wander = Node(
+        package='sentrio_cartographer', executable='offline_wander.py',
+        name='sentrio_offline_wander', output='screen',
+        parameters=[{'use_sim_time': True}],
+        condition=LaunchConfigurationEquals('mode', 'offline'),
+    )
+
+    # CycloneDDS — Jazzy fastcdr ABI bypass
     rmw_env = SetEnvironmentVariable(name='RMW_IMPLEMENTATION', value='rmw_cyclonedds_cpp')
 
     return LaunchDescription([rmw_env] + declare_args + [
-        gz_sim,
+        gz_sim_normal,
+        gz_sim_headless,
         rsp,
         spawn_robot,
         bridge,
@@ -182,5 +179,6 @@ def generate_launch_description():
         cartographer,
         occupancy_grid,
         rosbridge,
-        navigator,
+        online_nav,
+        offline_wander,
     ])

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import './MapCanvas.css'
 
 const ROSLIB = window.ROSLIB
@@ -6,98 +6,258 @@ const ROSLIB = window.ROSLIB
 export default function MapCanvas({ ros, connectionState, addLog }) {
   const canvasRef = useRef(null)
   const containerRef = useRef(null)
-  const listenerRef = useRef(null)
   const [mapInfo, setMapInfo] = useState(null)
+  const [robotMode, setRobotMode] = useState('—')
+  const [navState, setNavState] = useState({ state: '—', has_goal: false, scan_count: 0 })
+  const [goalDisplay, setGoalDisplay] = useState(null)
+  const [pathLength, setPathLength] = useState(0)
 
-  useEffect(() => {
-    if (!ros || connectionState !== 'connected') {
-      // Cleanup old listener
-      if (listenerRef.current) {
-        try { listenerRef.current.unsubscribe() } catch (e) { /* ignore */ }
-        listenerRef.current = null
-      }
-      return
-    }
+  // Render durumunu ref'lerde tutuyoruz, böylece her topic geldiğinde re-render gerekmiyor.
+  const stateRef = useRef({
+    map: null,
+    odom: { x: 0, y: 0, yaw: 0 },
+    path: [],
+    goal: null,
+  })
+  const goalPubRef = useRef(null)
 
+  // ───── Çizim fonksiyonu ──────────────────────────────────────────────
+  const draw = useCallback(() => {
     const canvas = canvasRef.current
     if (!canvas) return
+    const map = stateRef.current.map
+    if (!map) return
+
+    const w = map.info.width
+    const h = map.info.height
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w
+      canvas.height = h
+    }
     const ctx = canvas.getContext('2d')
 
-    const mapListener = new ROSLIB.Topic({
-      ros: ros,
-      name: '/map',
-      messageType: 'nav_msgs/OccupancyGrid'
-    })
-    listenerRef.current = mapListener
-
-    mapListener.subscribe((message) => {
-      const width = message.info.width
-      const height = message.info.height
-      const data = message.data
-      const resolution = message.info.resolution
-
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width
-        canvas.height = height
-      }
-
-      setMapInfo({
-        width,
-        height,
-        resolution: resolution.toFixed(3),
-        timestamp: new Date().toLocaleTimeString('tr-TR')
-      })
-
-      const imgData = ctx.createImageData(width, height)
-      const isBase64 = typeof data === 'string'
-      const decodedData = isBase64 ? atob(data) : data
-
-      for (let row = 0; row < height; row++) {
-        for (let col = 0; col < width; col++) {
-          const mapIndex = col + (height - row - 1) * width
-          let val = isBase64 ? decodedData.charCodeAt(mapIndex) : data[mapIndex]
-          if (isBase64 && val > 127) val -= 256
-
-          let r, g, b
-          if (val === -1) {
-            // Bilinmeyen – koyu gri-mavi
-            r = 25; g = 30; b = 48
-          } else if (val === 100) {
-            // Engel – parlak cyan-beyaz
-            r = 0; g = 235; b = 200
-          } else if (val === 0) {
-            // Boş alan – koyu lacivert
-            r = 16; g = 22; b = 40
-          } else {
-            // Ara değerler
-            const t = val / 100.0
-            r = Math.floor(16 + t * (0 - 16) + t * 235)
-            g = Math.floor(22 + t * (235 - 22))
-            b = Math.floor(40 + t * (200 - 40))
-          }
-
-          const pixelIndex = (row * width + col) * 4
-          imgData.data[pixelIndex] = r
-          imgData.data[pixelIndex + 1] = g
-          imgData.data[pixelIndex + 2] = b
-          imgData.data[pixelIndex + 3] = 255
-        }
-      }
-      ctx.putImageData(imgData, 0, 0)
-    })
-
-    addLog('/map topic\'ine abone olundu.', 'info')
-
-    return () => {
-      if (listenerRef.current) {
-        try { listenerRef.current.unsubscribe() } catch (e) { /* ignore */ }
-        listenerRef.current = null
+    // Harita zemini
+    const data = map.data
+    const isBase64 = typeof data === 'string'
+    const decoded = isBase64 ? atob(data) : data
+    const img = ctx.createImageData(w, h)
+    for (let row = 0; row < h; row++) {
+      for (let col = 0; col < w; col++) {
+        const mapIdx = col + (h - row - 1) * w
+        let val = isBase64 ? decoded.charCodeAt(mapIdx) : data[mapIdx]
+        if (isBase64 && val > 127) val -= 256
+        const px = (row * w + col) * 4
+        if (val === -1)        { img.data[px]=25;  img.data[px+1]=30;  img.data[px+2]=48 }
+        else if (val === 0)    { img.data[px]=16;  img.data[px+1]=22;  img.data[px+2]=40 }
+        else if (val >= 50)    { img.data[px]=0;   img.data[px+1]=235; img.data[px+2]=200 }
+        else                   { img.data[px]=80;  img.data[px+1]=120; img.data[px+2]=140 }
+        img.data[px+3] = 255
       }
     }
-  }, [ros, connectionState, addLog])
+    ctx.putImageData(img, 0, 0)
+
+    const res = map.info.resolution
+    const ox  = map.info.origin.position.x
+    const oy  = map.info.origin.position.y
+    const worldToPx = (wx, wy) => ({
+      x: (wx - ox) / res,
+      y: h - 1 - (wy - oy) / res,
+    })
+
+    // Yol
+    const path = stateRef.current.path
+    if (path.length > 1) {
+      ctx.beginPath()
+      ctx.strokeStyle = '#00ebc8'
+      ctx.lineWidth = 1.4
+      path.forEach((p, i) => {
+        const q = worldToPx(p.pose.position.x, p.pose.position.y)
+        if (i === 0) ctx.moveTo(q.x, q.y); else ctx.lineTo(q.x, q.y)
+      })
+      ctx.stroke()
+    }
+
+    // Hedef
+    const goal = stateRef.current.goal
+    if (goal) {
+      const q = worldToPx(goal.x, goal.y)
+      ctx.beginPath()
+      ctx.arc(q.x, q.y, 3, 0, 2*Math.PI)
+      ctx.fillStyle = '#fbbf24'
+      ctx.fill()
+      ctx.beginPath()
+      ctx.arc(q.x, q.y, 6, 0, 2*Math.PI)
+      ctx.strokeStyle = 'rgba(251,191,36,0.6)'
+      ctx.lineWidth = 1
+      ctx.stroke()
+    }
+
+    // Robot
+    const odom = stateRef.current.odom
+    const r = worldToPx(odom.x, odom.y)
+    ctx.beginPath()
+    ctx.arc(r.x, r.y, 3, 0, 2*Math.PI)
+    ctx.fillStyle = '#3b82f6'
+    ctx.fill()
+    ctx.beginPath()
+    ctx.moveTo(r.x, r.y)
+    ctx.lineTo(r.x + 6 * Math.cos(-odom.yaw), r.y + 6 * Math.sin(-odom.yaw))
+    ctx.strokeStyle = '#3b82f6'
+    ctx.lineWidth = 1.5
+    ctx.stroke()
+  }, [])
+
+  // ───── Topic abonelikleri ────────────────────────────────────────────
+  useEffect(() => {
+    if (!ros || connectionState !== 'connected') return
+    const topics = []
+
+    const mapT = new ROSLIB.Topic({ ros, name: '/map', messageType: 'nav_msgs/OccupancyGrid' })
+    mapT.subscribe((msg) => {
+      stateRef.current.map = msg
+      setMapInfo({
+        width: msg.info.width,
+        height: msg.info.height,
+        resolution: msg.info.resolution.toFixed(3),
+        timestamp: new Date().toLocaleTimeString('tr-TR'),
+      })
+      draw()
+    })
+    topics.push(mapT)
+
+    const odomT = new ROSLIB.Topic({ ros, name: '/odom', messageType: 'nav_msgs/Odometry', throttle_rate: 100 })
+    odomT.subscribe((msg) => {
+      const p = msg.pose.pose.position
+      const q = msg.pose.pose.orientation
+      stateRef.current.odom = {
+        x: p.x, y: p.y,
+        yaw: Math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z)),
+      }
+      draw()
+    })
+    topics.push(odomT)
+
+    const pathT = new ROSLIB.Topic({ ros, name: '/planned_path', messageType: 'nav_msgs/Path' })
+    pathT.subscribe((msg) => {
+      stateRef.current.path = msg.poses || []
+      let len = 0
+      for (let i = 1; i < stateRef.current.path.length; i++) {
+        const a = stateRef.current.path[i-1].pose.position
+        const b = stateRef.current.path[i].pose.position
+        len += Math.hypot(b.x - a.x, b.y - a.y)
+      }
+      setPathLength(len)
+      draw()
+    })
+    topics.push(pathT)
+
+    const stateT = new ROSLIB.Topic({ ros, name: '/navigator_state', messageType: 'std_msgs/String' })
+    stateT.subscribe((msg) => {
+      try {
+        const d = JSON.parse(msg.data)
+        setNavState(d)
+        if (!d.has_goal) {
+          stateRef.current.goal = null
+          setGoalDisplay(null)
+        }
+      } catch (e) {}
+    })
+    topics.push(stateT)
+
+    const wanderT = new ROSLIB.Topic({ ros, name: '/wander_state', messageType: 'std_msgs/String' })
+    wanderT.subscribe((msg) => {
+      try {
+        const d = JSON.parse(msg.data)
+        setNavState({ state: 'WANDER ' + d.state, scan_count: d.best_sector, has_goal: false })
+      } catch (e) {}
+    })
+    topics.push(wanderT)
+
+    const modeT = new ROSLIB.Topic({ ros, name: '/robot_mode', messageType: 'std_msgs/String' })
+    modeT.subscribe((msg) => setRobotMode(msg.data))
+    topics.push(modeT)
+
+    // Goal pose publisher
+    goalPubRef.current = new ROSLIB.Topic({
+      ros, name: '/goal_pose', messageType: 'geometry_msgs/PoseStamped'
+    })
+
+    addLog('SLAM/odom/path/state topiclerine abone olundu.', 'info')
+
+    return () => {
+      topics.forEach(t => { try { t.unsubscribe() } catch (e) {} })
+      goalPubRef.current = null
+    }
+  }, [ros, connectionState, addLog, draw])
+
+  // ───── Tıklama → /goal_pose ──────────────────────────────────────────
+  const handleClick = useCallback((event) => {
+    const map = stateRef.current.map
+    const canvas = canvasRef.current
+    if (!map || !canvas || !goalPubRef.current) {
+      addLog('Önce harita yüklenmeli.', 'warning')
+      return
+    }
+    const rect = canvas.getBoundingClientRect()
+    const sx = canvas.width  / rect.width
+    const sy = canvas.height / rect.height
+    const px = (event.clientX - rect.left) * sx
+    const py = (event.clientY - rect.top)  * sy
+
+    const res = map.info.resolution
+    const ox = map.info.origin.position.x
+    const oy = map.info.origin.position.y
+    const mapY = map.info.height - 1 - py
+    const wx = ox + px * res
+    const wy = oy + mapY * res
+
+    stateRef.current.goal = { x: wx, y: wy }
+    setGoalDisplay({ x: wx, y: wy })
+
+    const msg = new ROSLIB.Message({
+      header: { frame_id: 'map', stamp: { sec: Math.floor(Date.now()/1000), nanosec: 0 } },
+      pose:   { position: { x: wx, y: wy, z: 0.0 }, orientation: { x:0, y:0, z:0, w:1 } }
+    })
+    goalPubRef.current.publish(msg)
+    addLog(`Hedef: (${wx.toFixed(2)}, ${wy.toFixed(2)}) m`, 'success')
+    draw()
+  }, [addLog, draw])
+
+  // ───── Mod renkleri ──────────────────────────────────────────────────
+  const modeBadge = (() => {
+    const m = (robotMode || '').toUpperCase()
+    if (m.includes('OFFLINE') || m === 'AUTONOMOUS') return { txt: 'OFFLINE WANDER', cls: 'mode-offline' }
+    if (m.includes('MANUAL')) return { txt: 'MANUEL', cls: 'mode-manual' }
+    if (m.includes('STOP') || m.includes('SAFETY')) return { txt: 'E-STOP', cls: 'mode-stop' }
+    if (m === '—' || !m) return { txt: 'ONLINE', cls: 'mode-online' }
+    return { txt: m, cls: 'mode-online' }
+  })()
+
+  const stateBadge = (() => {
+    const s = (navState.state || '—').toUpperCase()
+    if (s.includes('SCANNING'))         return { cls: 'state-scanning' }
+    if (s.includes('MOVING'))           return { cls: 'state-moving' }
+    if (s.includes('GOAL'))             return { cls: 'state-goal' }
+    if (s.includes('COMPLETE'))         return { cls: 'state-complete' }
+    if (s.includes('WANDER'))           return { cls: 'state-wander' }
+    return { cls: '' }
+  })()
 
   return (
     <div className="map-wrapper" ref={containerRef}>
+      <div className="map-overlay-bar">
+        <span className={`map-pill ${modeBadge.cls}`}>● {modeBadge.txt}</span>
+        <span className={`map-pill ${stateBadge.cls}`}>{navState.state}</span>
+        {goalDisplay && (
+          <span className="map-pill map-pill-goal">
+            🎯 {goalDisplay.x.toFixed(2)}, {goalDisplay.y.toFixed(2)} m
+          </span>
+        )}
+        {pathLength > 0 && (
+          <span className="map-pill map-pill-path">📏 {pathLength.toFixed(2)} m</span>
+        )}
+      </div>
+      <div className="map-hint mono">🎯 Haritaya tıkla → robot oraya gitsin (A* ile)</div>
       <div className="map-canvas-container">
         <canvas
           ref={canvasRef}
@@ -105,6 +265,8 @@ export default function MapCanvas({ ros, connectionState, addLog }) {
           width={200}
           height={200}
           className="map-canvas"
+          onClick={handleClick}
+          style={{ cursor: 'crosshair' }}
         />
         {connectionState !== 'connected' && (
           <div className="map-overlay">
