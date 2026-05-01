@@ -32,6 +32,25 @@ import heapq
 import json
 
 
+#!/usr/bin/env python3
+"""
+SENTRIO Navigator — Frontier Keşif + A* Nokta-Nokta Navigasyon (Yumuşak Sürüşlü)
+═════════════════════════════════════════════════════════════════
+"""
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+from nav_msgs.msg import OccupancyGrid, Path, Odometry
+from sensor_msgs.msg import LaserScan, Imu
+from geometry_msgs.msg import Twist, PoseStamped
+from std_msgs.msg import Bool, String
+import numpy as np
+import math
+import time
+import heapq
+import json
+
+
 def quat_to_yaw(q):
     siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
     cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
@@ -46,14 +65,14 @@ class SentrioNavigator(Node):
     STATE_GOAL_DRIVE         = "GOAL_DRIVE"
     STATE_COMPLETE           = "MAPPING_COMPLETE"
 
-    SCAN_DURATION       = 8.0    # frontier modunda tarama bekleme süresi
-    COLLISION_DISTANCE  = 0.22   # acil durdurma engel mesafesi (m)
+    SCAN_DURATION       = 8.0    
+    COLLISION_DISTANCE  = 0.22   
     DRIVE_SPEED         = 0.15
     TURN_SPEED          = 0.5
-    GOAL_TOLERANCE      = 0.18   # waypoint'e yaklaşma eşiği (m)
-    FINAL_GOAL_TOLERANCE = 0.20  # nihai hedefe yaklaşma (m)
+    GOAL_TOLERANCE      = 0.18   
+    FINAL_GOAL_TOLERANCE = 0.20  
     NO_FRONTIER_STREAK  = 4
-    ROBOT_RADIUS_CELLS  = 3      # A* engel inflate (~0.15m @ 0.05res)
+    ROBOT_RADIUS_CELLS  = 3      
 
     def __init__(self):
         super().__init__('sentrio_navigator')
@@ -63,9 +82,9 @@ class SentrioNavigator(Node):
         self.scan_start_time = None
         self.scan_count = 0
         self.no_frontier_count = 0
-        self.current_path = []          # list of (world_x, world_y) waypoints
+        self.current_path = []          
         self.path_idx = 0
-        self.user_goal = None           # (x, y) — set by /goal_pose
+        self.user_goal = None           
         self.last_scan = None
         self.occupancy_grid = None
         self.grid_info = None
@@ -75,6 +94,14 @@ class SentrioNavigator(Node):
         self.have_odom = False
         self.mode = "AUTO"
 
+# SMOOTHER PARAMETRELERİ
+        self.target_v = 0.0
+        self.target_w = 0.0
+        self.current_v = 0.0
+        self.current_w = 0.0
+        self.MAX_ACCEL_V = 0.3  # Ani freni engellemek için ivme sınırı
+        self.MAX_ACCEL_W = 1.0
+        
         reliable_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.VOLATILE,
@@ -95,7 +122,7 @@ class SentrioNavigator(Node):
         self.create_subscription(String,       '/mode',        self.mode_cb,  10)
         self.create_subscription(PoseStamped,  '/goal_pose',   self.goal_cb,  10)
 
-        # Ana döngü 10 Hz
+        # Ana döngü 10 Hz (0.1 sn)
         self.timer = self.create_timer(0.1, self.fsm_loop)
 
         self.start_scanning()
@@ -115,7 +142,6 @@ class SentrioNavigator(Node):
         self.grid_info = msg.info
 
     def imu_cb(self, msg):
-        # /odom yoksa fallback: gyro Z'den yaw integre et (eski davranış)
         if self.have_odom:
             return
         now = time.time()
@@ -147,7 +173,6 @@ class SentrioNavigator(Node):
         gy = msg.pose.position.y
         self.user_goal = (gx, gy)
         self.get_logger().info(f'[GOAL] Yeni hedef: ({gx:.2f}, {gy:.2f})')
-        # Hedef geldiğinde direkt GOAL_DRIVE'a geç (her durumdan)
         self.stop_scanning()
         self.state = self.STATE_GOAL_DRIVE
         self.current_path = []
@@ -158,6 +183,10 @@ class SentrioNavigator(Node):
     # ═════════════════════════════════════════════════════════════════════
     def fsm_loop(self):
         if self.mode != "AUTO":
+            # Manuel moda geçildiyse yumuşak frenle durdur
+            self.target_v = 0.0
+            self.target_w = 0.0
+            self._apply_velocity_smoothing()
             return
 
         # Durum yayını
@@ -186,6 +215,42 @@ class SentrioNavigator(Node):
         elif self.state == self.STATE_COMPLETE:
             self.stop_robot()
 
+        # FSM sonrası hız hedeflerini yumuşatarak motora (simülasyona) gönder
+        self._apply_velocity_smoothing()
+
+    def _apply_velocity_smoothing(self):
+        # 10 Hz döngü süresi
+        dt = 0.1
+        dv = self.target_v - self.current_v
+        dw = self.target_w - self.current_w
+        
+        # Dinamik İvme: Eğer yavaşlıyorsak (fren), daha düşük bir ivme kullanarak sarsıntıyı önle
+        # target_v sıfırsa veya mevcut hızdan küçükse fren ivmesi uygula
+        is_braking = abs(self.target_v) < abs(self.current_v)
+        accel_limit_v = self.MAX_ACCEL_V * 0.5 if is_braking else self.MAX_ACCEL_V[cite: 1]
+        
+        step_v = accel_limit_v * dt
+        step_w = self.MAX_ACCEL_W * dt
+        
+        # Lineer Hız Yumuşatma (Rampa)
+        if abs(dv) > step_v:
+            self.current_v += math.copysign(step_v, dv)
+        else:
+            self.current_v = self.target_v
+            
+        # Açısal Hız Yumuşatma
+        if abs(dw) > step_w:
+            self.current_w += math.copysign(step_w, dw)
+        else:
+            self.current_w = self.target_w
+
+        # Komut Gönderimi: Hareket devam ediyorsa veya duruş tamamlanıyorsa publish et
+        if abs(self.current_v) > 0.001 or abs(self.current_w) > 0.001 or (self.target_v == 0.0):
+             cmd = Twist()
+             cmd.linear.x = float(self.current_v)
+             cmd.angular.z = float(self.current_w)
+             self.cmd_pub.publish(cmd)
+
     def _fsm_scanning(self):
         if self.scan_start_time is None:
             self.scan_start_time = time.time()
@@ -198,7 +263,6 @@ class SentrioNavigator(Node):
             self.state = self.STATE_SELECTING_FRONTIER
 
     def _fsm_selecting_frontier(self):
-        # Eğer kullanıcı hedefi varsa frontier'a hiç gitmiyoruz
         if self.user_goal is not None:
             self.state = self.STATE_GOAL_DRIVE
             return
@@ -214,10 +278,8 @@ class SentrioNavigator(Node):
                 self.start_scanning()
             return
 
-        # Frontier'a A* ile yol planla
         path = self.plan_astar(frontier)
         if path is None or len(path) < 2:
-            # Yol bulunamadı, biraz daha dolaş
             self.no_frontier_count += 1
             self.state = self.STATE_SCANNING
             self.start_scanning()
@@ -228,7 +290,6 @@ class SentrioNavigator(Node):
         self.publish_path(path)
         self.no_frontier_count = 0
         self.state = self.STATE_MOVING
-        self.get_logger().info(f'[FSM] Frontier hedefi: ({frontier[0]:.2f},{frontier[1]:.2f}), {len(path)} waypoint')
 
     def _fsm_moving_to_frontier(self):
         if self.check_collision():
@@ -239,11 +300,9 @@ class SentrioNavigator(Node):
             return
 
         if not self.follow_path(self.FINAL_GOAL_TOLERANCE):
-            return  # path bitti
-        # follow_path False döndü → hedefe ulaşıldı
-        self.stop_robot()
-        self.state = self.STATE_SCANNING
-        self.start_scanning()
+            self.stop_robot()
+            self.state = self.STATE_SCANNING
+            self.start_scanning()
 
     def _fsm_goal_drive(self):
         if self.user_goal is None:
@@ -251,7 +310,6 @@ class SentrioNavigator(Node):
             self.start_scanning()
             return
 
-        # Engel kontrolü
         if self.check_collision():
             self.stop_robot()
             self.get_logger().warn('[GOAL] Engel — path yeniden planlanacak.')
@@ -259,13 +317,11 @@ class SentrioNavigator(Node):
             self.path_idx = 0
             return
 
-        # Plan yoksa veya path bittiyse, plan yap
         if not self.current_path or self.path_idx >= len(self.current_path):
             if self.occupancy_grid is None:
                 return
             path = self.plan_astar(self.user_goal)
             if path is None or len(path) < 2:
-                self.get_logger().warn('[GOAL] A* yol bulamadi, scan moduna geciyorum.')
                 self.user_goal = None
                 self.publish_path([])
                 self.state = self.STATE_SCANNING
@@ -274,37 +330,25 @@ class SentrioNavigator(Node):
             self.current_path = path
             self.path_idx = 0
             self.publish_path(path)
-            self.get_logger().info(f'[GOAL] A* path {len(path)} waypoint')
 
-        # Yolda ilerle
         if not self.follow_path(self.FINAL_GOAL_TOLERANCE):
-            return  # devam ediyor
-        # Hedefe ulaşıldı
-        self.stop_robot()
-        self.get_logger().info('[GOAL] Hedefe ulasildi.')
-        self.user_goal = None
-        self.publish_path([])
-        # Hedef sonrası tekrar otomatik frontier exploration moduna geç
-        self.state = self.STATE_SCANNING
-        self.start_scanning()
+            self.stop_robot()
+            self.user_goal = None
+            self.publish_path([])
+            self.state = self.STATE_SCANNING
+            self.start_scanning()
 
     # ═════════════════════════════════════════════════════════════════════
     # Path takibi (carrot pursuit)
     # ═════════════════════════════════════════════════════════════════════
     def follow_path(self, final_tolerance):
-        """
-        path ilerlemiyorsa True (devam ediyor).
-        Hedef ulaşılmışsa False döner.
-        """
         if not self.current_path:
             return False
 
-        # Önce: nihai noktaya yakınsak bitir
         gx, gy = self.current_path[-1]
         if math.hypot(gx - self.robot_x, gy - self.robot_y) < final_tolerance:
             return False
 
-        # Sonra: mevcut waypoint geçildiyse ileri waypoint seç (carrot)
         while self.path_idx < len(self.current_path) - 1:
             wx, wy = self.current_path[self.path_idx]
             if math.hypot(wx - self.robot_x, wy - self.robot_y) < self.GOAL_TOLERANCE:
@@ -318,18 +362,18 @@ class SentrioNavigator(Node):
         target_yaw = math.atan2(dy, dx)
         yaw_err = self.normalize_angle(target_yaw - self.robot_yaw)
 
-        cmd = Twist()
+        # Hız komutlarını doğrudan publish etmek yerine hedefe (target) yazıyoruz
         if abs(yaw_err) > 0.4:
-            cmd.angular.z = self.TURN_SPEED if yaw_err > 0 else -self.TURN_SPEED
-            cmd.linear.x = 0.0
+            self.target_v = 0.0
+            self.target_w = self.TURN_SPEED if yaw_err > 0 else -self.TURN_SPEED
         else:
-            cmd.linear.x = self.DRIVE_SPEED
-            cmd.angular.z = max(-self.TURN_SPEED, min(self.TURN_SPEED, yaw_err * 1.5))
-        self.cmd_pub.publish(cmd)
+            self.target_v = self.DRIVE_SPEED
+            self.target_w = max(-self.TURN_SPEED, min(self.TURN_SPEED, yaw_err * 1.5))
+        
         return True
 
     # ═════════════════════════════════════════════════════════════════════
-    # Tarama Kontrol
+    # Kontrol
     # ═════════════════════════════════════════════════════════════════════
     def start_scanning(self):
         self.scan_start_time = None
@@ -344,10 +388,12 @@ class SentrioNavigator(Node):
         self.scan_start_time = None
 
     def stop_robot(self):
-        self.cmd_pub.publish(Twist())
+        # Fren yapmak için hedefleri sıfırla (fsm_loop bunu yumuşatarak uygular)
+        self.target_v = 0.0
+        self.target_w = 0.0
 
     # ═════════════════════════════════════════════════════════════════════
-    # Frontier Tespiti
+    # Frontier Tespiti & A* (Değişmedi)
     # ═════════════════════════════════════════════════════════════════════
     def find_best_frontier(self):
         if self.occupancy_grid is None or self.grid_info is None:
@@ -412,9 +458,6 @@ class SentrioNavigator(Node):
             clusters.append(cluster)
         return clusters
 
-    # ═════════════════════════════════════════════════════════════════════
-    # A* yol planlama
-    # ═════════════════════════════════════════════════════════════════════
     def world_to_grid(self, wx, wy):
         if self.grid_info is None:
             return None
@@ -432,12 +475,9 @@ class SentrioNavigator(Node):
         return (ox + (gx + 0.5) * res, oy + (gy + 0.5) * res)
 
     def build_inflated_grid(self):
-        """Engelleri robot yarıçapı kadar şişir."""
         grid = self.occupancy_grid.copy()
         h, w = grid.shape
-        # Engelli (>50) hücreleri ve sınırı şişir
         obs_mask = grid > 50
-        # bilinmeyen (-1) hücreleri de gidilemez kabul et (güvenlik)
         unknown_mask = grid == -1
         blocked = obs_mask | unknown_mask
 
@@ -449,10 +489,9 @@ class SentrioNavigator(Node):
                     continue
                 shifted = np.roll(np.roll(blocked, dy, axis=0), dx, axis=1)
                 inflated = inflated | shifted
-        return inflated  # True = blocked
+        return inflated
 
     def plan_astar(self, goal_world):
-        """A* on inflated grid. Returns world-frame waypoint list or None."""
         if self.occupancy_grid is None or self.grid_info is None:
             return None
 
@@ -461,15 +500,11 @@ class SentrioNavigator(Node):
         h, w = self.occupancy_grid.shape
 
         if not (0 <= start[0] < w and 0 <= start[1] < h):
-            self.get_logger().warn('[A*] Robot harita disinda.')
             return None
         if not (0 <= goal[0] < w and 0 <= goal[1] < h):
-            self.get_logger().warn('[A*] Hedef harita disinda.')
             return None
 
         blocked = self.build_inflated_grid()
-        # Eğer start blocked ise: robot kendi pozisyonu engel sayılmamalı.
-        # Yakındaki blocked'ı maskle.
         sx, sy = start
         if blocked[sy, sx]:
             for dy in range(-2, 3):
@@ -478,7 +513,6 @@ class SentrioNavigator(Node):
                         blocked[sy+dy, sx+dx] = False
         gx, gy = goal
         if blocked[gy, gx]:
-            # Hedef yakın komşuda boş bir hücre var mı?
             found = False
             for r in range(1, 6):
                 for dy in range(-r, r+1):
@@ -491,10 +525,8 @@ class SentrioNavigator(Node):
                     if found: break
                 if found: break
             if not found:
-                self.get_logger().warn('[A*] Hedef engel icinde, alternatif yok.')
                 return None
 
-        # 8-connected A*
         def heur(a, b):
             return math.hypot(a[0]-b[0], a[1]-b[1])
 
@@ -512,17 +544,14 @@ class SentrioNavigator(Node):
             it += 1
             _, cur = heapq.heappop(open_heap)
             if cur == goal:
-                # Reconstruct
                 path_cells = [cur]
                 while cur in came_from:
                     cur = came_from[cur]
                     path_cells.append(cur)
                 path_cells.reverse()
-                # Decimate (her 3 hücrede bir nokta yeterli)
                 decimated = path_cells[::3]
                 if decimated[-1] != path_cells[-1]:
                     decimated.append(path_cells[-1])
-                # World coords
                 return [self.grid_to_world(c[0], c[1]) for c in decimated]
 
             for dx, dy, cost in neighbors:
@@ -538,7 +567,6 @@ class SentrioNavigator(Node):
                     f = tentative + heur((nx, ny), goal)
                     heapq.heappush(open_heap, (f, (nx, ny)))
 
-        self.get_logger().warn(f'[A*] Yol bulunamadi (iter={it}).')
         return None
 
     def publish_path(self, path):
@@ -554,9 +582,6 @@ class SentrioNavigator(Node):
             msg.poses.append(ps)
         self.path_pub.publish(msg)
 
-    # ═════════════════════════════════════════════════════════════════════
-    # Çarpışma kontrolü
-    # ═════════════════════════════════════════════════════════════════════
     def check_collision(self):
         if self.last_scan is None:
             return False
@@ -564,7 +589,6 @@ class SentrioNavigator(Node):
         n = len(ranges)
         if n == 0:
             return False
-        # Önü ±30°
         front_end = n // 6
         back_start = n - n // 6
         for i in list(range(0, front_end)) + list(range(back_start, n)):
@@ -588,12 +612,12 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        # Koddan tamamen çıkarken garanti stop (bu instant olabilir, sorun yok çünkü simülasyon kapanıyor)
         node.cmd_pub.publish(Twist())
         ctrl = Bool(); ctrl.data = False
         node.scan_ctrl_pub.publish(ctrl)
         node.destroy_node()
         rclpy.shutdown()
-
 
 if __name__ == '__main__':
     main()

@@ -8,16 +8,16 @@
   <xacro:property name="chassis_length" value="0.18"/>
   <xacro:property name="chassis_width"  value="0.14"/>
   <xacro:property name="chassis_height" value="0.06"/>
-  <xacro:property name="chassis_mass"   value="1.2"/> <!-- Ağırlık artırıldı (daha stabil) -->
-  <xacro:property name="wheel_mass"     value="0.1"/> <!-- Tekerlek ağırlığı artırıldı -->
+  <xacro:property name="chassis_mass"   value="1.2"/>
+  <xacro:property name="wheel_mass"     value="0.1"/>
   <xacro:property name="caster_radius"  value="0.020"/>
   <xacro:property name="caster_mass"    value="0.05"/>
 
   <!-- ============== INERTIA HELPERS ============== -->
   <xacro:macro name="box_inertia" params="m x y z">
     <inertial>
-      <!-- Ağırlık merkezini (CoM) Z ekseninde aşağıya, X ekseninde biraz geriye çekiyoruz -->
-      <origin xyz="-0.02 0 -0.01" rpy="0 0 0"/> 
+      <!-- Ağırlık merkezini tekrar merkeze alıyoruz çünkü 4 tekerimiz var artık -->
+      <origin xyz="0 0 -0.01" rpy="0 0 0"/> 
       <mass value="${m}"/>
       <inertia ixx="${m*(y*y+z*z)/12.0}" ixy="0" ixz="0"
                iyy="${m*(x*x+z*z)/12.0}" iyz="0"
@@ -64,7 +64,6 @@
   <joint name="base_footprint_to_base" type="fixed">
     <parent link="base_footprint"/>
     <child link="base_link"/>
-    <!-- Şasiyi tekerlek yarıçapından biraz daha yukarı kaldırıyoruz -->
     <origin xyz="0 0 ${wheel_radius + 0.01}" rpy="0 0 0"/>
   </joint>
 
@@ -86,8 +85,8 @@
     <joint name="${prefix}_wheel_joint" type="continuous">
       <parent link="base_link"/>
       <child link="${prefix}_wheel_link"/>
-      <!-- Tekerlekleri şasinin biraz daha arkasına monte ediyoruz -->
-      <origin xyz="-0.02 ${y_offset} ${-chassis_height/2 - 0.01}" rpy="0 0 0"/>
+      <!-- Tahrik tekerleklerini tam merkeze geri aldık -->
+      <origin xyz="0 ${y_offset} ${-chassis_height/2 - 0.01}" rpy="0 0 0"/>
       <axis xyz="0 1 0"/>
     </joint>
   </xacro:macro>
@@ -95,10 +94,8 @@
   <xacro:wheel prefix="left"  y_offset="${wheel_base/2}"/>
   <xacro:wheel prefix="right" y_offset="${-wheel_base/2}"/>
 
-  <!-- ============== CASTER (Sarhoş Tekerlek) ============== -->
-  <!-- Öne veya arkaya devrilmeyi önlemek için, eğer 2WD kullanıyorsan 
-       genelde önde veya arkada destlek tekerleği olur. Biz öne koyacağız. -->
-  <link name="caster_link">
+  <!-- ============== FRONT CASTER (Ön Destek Tekeri) ============== -->
+  <link name="front_caster_link">
     <visual>
       <geometry><sphere radius="${caster_radius}"/></geometry>
       <material name="grey"><color rgba="0.5 0.5 0.5 1"/></material>
@@ -109,11 +106,28 @@
     <xacro:sphere_inertia m="${caster_mass}" r="${caster_radius}"/>
   </link>
 
-  <joint name="caster_joint" type="fixed">
+  <joint name="front_caster_joint" type="fixed">
     <parent link="base_link"/>
-    <child link="caster_link"/>
-    <!-- Caster tekerleği şasinin önüne ve tekerleklerle aynı hizaya (yere değecek şekilde) yerleştiriyoruz -->
+    <child link="front_caster_link"/>
     <origin xyz="${chassis_length/2 - caster_radius} 0 ${-(chassis_height/2 + 0.01 + wheel_radius - caster_radius)}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- ============== REAR CASTER (Arka Destek Tekeri - YENİ) ============== -->
+  <link name="rear_caster_link">
+    <visual>
+      <geometry><sphere radius="${caster_radius}"/></geometry>
+      <material name="grey"><color rgba="0.5 0.5 0.5 1"/></material>
+    </visual>
+    <collision>
+      <geometry><sphere radius="${caster_radius}"/></geometry>
+    </collision>
+    <xacro:sphere_inertia m="${caster_mass}" r="${caster_radius}"/>
+  </link>
+
+  <joint name="rear_caster_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="rear_caster_link"/>
+    <origin xyz="${-chassis_length/2 + caster_radius} 0 ${-(chassis_height/2 + 0.01 + wheel_radius - caster_radius)}" rpy="0 0 0"/>
   </joint>
 
   <!-- ============== LIDAR (TFMini eşdeğeri 360°) ============== -->
@@ -159,9 +173,8 @@
       <right_joint>right_wheel_joint</right_joint>
       <wheel_separation>${wheel_base}</wheel_separation>
       <wheel_radius>${wheel_radius}</wheel_radius>
-      <!-- İvmeyi sınırlıyoruz ki birden fırlayıp takla atmasın -->
-      <max_linear_acceleration>0.5</max_linear_acceleration>
-      <max_angular_acceleration>1.0</max_angular_acceleration>
+      <max_linear_acceleration>1.0</max_linear_acceleration>
+      <max_angular_acceleration>2.0</max_angular_acceleration>
       <topic>cmd_vel</topic>
       <odom_topic>odom</odom_topic>
       <frame_id>odom</frame_id>
@@ -182,18 +195,25 @@
     <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
   </gazebo>
 
-  <!-- ====== Caster sürtünme: SIFIR olmalı ki dönüşleri engellemesin ====== -->
-  <gazebo reference="caster_link">
-    <!-- Sürtünmeyi sıfırlıyoruz -->
+  <!-- ====== Ön Caster Sürtünme SIFIR ====== -->
+  <gazebo reference="front_caster_link">
     <mu1>0.0</mu1>
     <mu2>0.0</mu2>
-    <!-- Yere basma sertliğini (kp, kd) azaltıp süspansiyon etkisi yaratıyoruz -->
     <kp>100000.0</kp>
     <kd>100.0</kd>
-    <!-- Tekerleğin zemine gömülmesini engeller -->
     <minDepth>0.001</minDepth>
   </gazebo>
 
+  <!-- ====== Arka Caster Sürtünme SIFIR ====== -->
+  <gazebo reference="rear_caster_link">
+    <mu1>0.0</mu1>
+    <mu2>0.0</mu2>
+    <kp>100000.0</kp>
+    <kd>100.0</kd>
+    <minDepth>0.001</minDepth>
+  </gazebo>
+
+  <!-- ====== Ana Tahrik Tekerlekleri Sürtünme ====== -->
   <gazebo reference="left_wheel_link">
     <mu1>1.0</mu1>
     <mu2>1.0</mu2>

@@ -1,16 +1,23 @@
 <?xml version="1.0"?>
 <sdf version="1.10">
-  <world name="empty_room">
+  <world name="sentrio_world">
 
+    <!-- FİZİK AYARLARI: 1ms adım boyutu stabilite için idealdir -->
     <physics name="1ms" type="ode">
       <max_step_size>0.001</max_step_size>
       <real_time_factor>1.0</real_time_factor>
     </physics>
 
-    <plugin filename="gz-sim-physics-system"        name="gz::sim::systems::Physics"/>
-    <plugin filename="gz-sim-user-commands-system"  name="gz::sim::systems::UserCommands"/>
+    <!-- PLUGINS -->
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
     <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
-    <plugin filename="gz-sim-contact-system"        name="gz::sim::systems::Contact"/>
+    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>
+
+    <!-- YERÇEKİMİ VE ORTAM -->
+    <gravity>0 0 -9.8</gravity>
+    <magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>
+    <atmosphere type='adiabatic'/>
 
     <light type="directional" name="sun">
       <pose>0 0 10 0 0 0</pose>
@@ -19,15 +26,40 @@
       <direction>-0.3 -0.5 -1</direction>
     </light>
 
-    <!-- ZEMIN -->
+    <!-- GÜÇLENDİRİLMİŞ ZEMİN (GROUND PLANE) -->
     <model name="ground_plane">
       <static>true</static>
       <link name="link">
         <collision name="collision">
-          <geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>20 20</size>
+            </plane>
+          </geometry>
+          <surface>
+            <friction>
+              <ode>
+                <mu>1.0</mu>
+                <mu2>1.0</mu2>
+              </ode>
+            </friction>
+            <contact>
+              <ode>
+                <!-- Robotun zıplamasını önlemek için yumuşatılmış zemin -->
+                <kp>1000000.0</kp>
+                <kd>100.0</kd>
+              </ode>
+            </contact>
+          </surface>
         </collision>
         <visual name="visual">
-          <geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>20 20</size>
+            </plane>
+          </geometry>
           <material>
             <ambient>0.4 0.4 0.4 1</ambient>
             <diffuse>0.55 0.55 0.55 1</diffuse>
@@ -36,7 +68,7 @@
       </link>
     </model>
 
-    <!-- 4x4 m ODA — duvarlar -->
+    <!-- ODA DUVARLARI (4x4 m) -->
     <model name="wall_north">
       <static>true</static>
       <pose>0 2.0 0.5 0 0 0</pose>
@@ -46,6 +78,7 @@
           <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual>
       </link>
     </model>
+    
     <model name="wall_south">
       <static>true</static>
       <pose>0 -2.0 0.5 0 0 0</pose>
@@ -55,6 +88,7 @@
           <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual>
       </link>
     </model>
+    
     <model name="wall_east">
       <static>true</static>
       <pose>2.0 0 0.5 0 0 0</pose>
@@ -64,6 +98,7 @@
           <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual>
       </link>
     </model>
+    
     <model name="wall_west">
       <static>true</static>
       <pose>-2.0 0 0.5 0 0 0</pose>
@@ -74,7 +109,7 @@
       </link>
     </model>
 
-    <!-- ENGEL — kutu -->
+    <!-- ENGELLER -->
     <model name="obstacle_box1">
       <static>true</static>
       <pose>0.8 0.5 0.15 0 0 0</pose>
@@ -94,6 +129,16 @@
           <material><diffuse>0.4 0.7 0.1 1</diffuse></material></visual>
       </link>
     </model>
-
+  <model name="test_obstacle_blue">
+      <static>true</static>
+      <pose>0.5 -1.2 0.25 0 0 0</pose> <!-- Konum: X=0.5, Y=-1.2 -->
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.15</radius><length>0.5</length></cylinder></geometry></collision>
+        <visual name="v">
+          <geometry><cylinder><radius>0.15</radius><length>0.5</length></cylinder></geometry>
+          <material><ambient>0 0 1 1</ambient><diffuse>0 0 0.8 1</diffuse></material> <!-- Mavi renk -->
+        </visual>
+      </link>
+    </model>
   </world>
 </sdf>
