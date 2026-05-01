@@ -404,11 +404,11 @@ function drawMap() {
     }
     ctx.putImageData(imgData, 0, 0);
 
-    // A* yol çizgisi
+    // A* yol çizgisi (turuncu — engel rengi mavi/cyan, çakışma olmasın)
     if (plannedPath.length > 1) {
         ctx.beginPath();
-        ctx.strokeStyle = '#10b981';
-        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = '#fb923c';
+        ctx.lineWidth = 2;
         plannedPath.forEach((p, i) => {
             const px = worldToPixel(p.pose.position.x, p.pose.position.y);
             if (!px) return;

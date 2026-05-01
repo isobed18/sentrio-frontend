@@ -120,7 +120,7 @@
 .state-wander   { color: #fbbf24; }
 
 .map-pill-goal { background: rgba(251,191,36,0.18); color: #fbbf24; border-color: rgba(251,191,36,0.4); }
-.map-pill-path { background: rgba(16,185,129,0.18); color: #6ee7b7; border-color: rgba(16,185,129,0.4); }
+.map-pill-path { background: rgba(251,146,60,0.18); color: #fb923c; border-color: rgba(251,146,60,0.4); }
 
 .map-hint {
   font-size: 0.7rem;

@@ -31,6 +31,7 @@ from geometry_msgs.msg import Point
 import math
 import time
 import json
+import random
 
 
 class OfflineWander(Node):
@@ -68,6 +69,10 @@ class OfflineWander(Node):
         self.state = "WAIT_SCAN"
         self.state_start_time = time.time()
         self.emergency_halt = False
+        # "Merkezde takilma" tespiti icin son secimleri tut
+        self.recent_sectors = []         # son N sektor secimi
+        self.recent_open_dists = []      # son N best_open mesafesi
+        self.RECENT_HISTORY_LEN = 5
 
         # 20 Hz kontrol döngüsü (firmware ile uyumlu)
         self.timer = self.create_timer(0.05, self.fsm_loop)
@@ -152,24 +157,48 @@ class OfflineWander(Node):
                 sector_min[sec] = r
         self.sector_min = sector_min
 
-        # En geniş açık sektörü seç
-        best = -1
-        best_open = 0.0
-        for s in range(self.VFH_NUM_SECTORS):
-            if sector_min[s] < self.VFH_BLOCK_THRESHOLD_M:
-                continue
-            if sector_min[s] > best_open:
-                best_open = sector_min[s]
-                best = s
-        self.best_sector = best
-        self.best_open = best_open
+        # Acik sektorler ve mesafeleri
+        open_sectors = [(s, sector_min[s]) for s in range(self.VFH_NUM_SECTORS)
+                        if sector_min[s] >= self.VFH_BLOCK_THRESHOLD_M]
 
-        if best < 0:
+        if not open_sectors:
             # Tamamı engel: 180° dön
+            best = -1
+            best_open = 0.0
             self.target_w = self.WANDER_TURN_SPEED
             self.signed_sec = self.VFH_NUM_SECTORS // 2
             self.get_logger().warn("Tamami engel! 180 don.")
         else:
+            # ─── "Merkezde takilma" tespiti ────────────────────────────────
+            # Son 5 secimde ayni en buyuk mesafe (~oda merkezindeyiz, her yere
+            # acik) ise -> yon secimini RASTGELE yap, yoksa surekli ayni
+            # sektore donup yerinde donmeye baslar.
+            max_open = max(d for _, d in open_sectors)
+            stuck_in_open_space = False
+            if len(self.recent_open_dists) >= self.RECENT_HISTORY_LEN:
+                # son N taramada da etrafin ayni acikligi (variance dusuk)
+                avg = sum(self.recent_open_dists) / len(self.recent_open_dists)
+                variance = sum((d - avg)**2 for d in self.recent_open_dists) / len(self.recent_open_dists)
+                if variance < 0.15 and max_open > 1.5:
+                    # Etrafin hep cok acik - merkezdeyiz, kesfe ihtiyac var
+                    stuck_in_open_space = True
+
+            if stuck_in_open_space:
+                # Rastgele bir acik sektor sec — bilinmeyen yone yonel
+                # Tercihen son secilenden FARKLI bir sektor olsun
+                last_sec = self.recent_sectors[-1] if self.recent_sectors else -1
+                candidates = [s for s, _ in open_sectors if s != last_sec]
+                if not candidates:
+                    candidates = [s for s, _ in open_sectors]
+                best = random.choice(candidates)
+                best_open = sector_min[best]
+                self.get_logger().info(f"[KESF] Merkez/acik alan tespit edildi -> rastgele sektor {best}")
+            else:
+                # Normal: en uzak acik sektoru sec
+                best, best_open = max(open_sectors, key=lambda x: x[1])
+
+            self.best_sector = best
+            self.best_open = best_open
             signed = best
             if signed >= self.VFH_NUM_SECTORS // 2:
                 signed -= self.VFH_NUM_SECTORS
@@ -177,6 +206,16 @@ class OfflineWander(Node):
             self.target_w = self.WANDER_TURN_SPEED if signed >= 0 else -self.WANDER_TURN_SPEED
             self.get_logger().info(f"Sektor {best} (ileri={signed}) acikLik={best_open:.2f}m -> TURN")
 
+            # Tarihce guncelle
+            self.recent_sectors.append(best)
+            self.recent_open_dists.append(max_open)
+            if len(self.recent_sectors) > self.RECENT_HISTORY_LEN:
+                self.recent_sectors.pop(0)
+            if len(self.recent_open_dists) > self.RECENT_HISTORY_LEN:
+                self.recent_open_dists.pop(0)
+
+        self.best_sector = best
+        self.best_open = best_open
         self.state = "TURN"
         self.state_start_time = time.time()
 

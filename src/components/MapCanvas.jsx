@@ -64,12 +64,12 @@ export default function MapCanvas({ ros, connectionState, addLog }) {
       y: h - 1 - (wy - oy) / res,
     })
 
-    // Yol
+    // Yol (turuncu — engel cyan/blue, çakışma olmasın)
     const path = stateRef.current.path
     if (path.length > 1) {
       ctx.beginPath()
-      ctx.strokeStyle = '#00ebc8'
-      ctx.lineWidth = 1.4
+      ctx.strokeStyle = '#fb923c'
+      ctx.lineWidth = 2
       path.forEach((p, i) => {
         const q = worldToPx(p.pose.position.x, p.pose.position.y)
         if (i === 0) ctx.moveTo(q.x, q.y); else ctx.lineTo(q.x, q.y)

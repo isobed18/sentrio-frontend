@@ -56,15 +56,18 @@ class OnlineNavigator(Node):
 
     # Hareket parametreleri
     SCAN_DURATION       = 8.0
-    COLLISION_DISTANCE  = 0.22
-    DRIVE_SPEED         = 0.15
+    COLLISION_DISTANCE  = 0.30      # eski 0.22 yetersizdi (range_min + tampon)
+    DRIVE_SPEED         = 0.13
     TURN_SPEED          = 0.5
     GOAL_TOLERANCE      = 0.18
-    FINAL_GOAL_TOLERANCE = 0.20
-    NO_FRONTIER_STREAK  = 4
-    ROBOT_RADIUS_CELLS  = 3
+    FINAL_GOAL_TOLERANCE = 0.22
+    NO_FRONTIER_STREAK  = 10        # eski 4 cok erken COMPLETE'e dusurmustu
+    ROBOT_RADIUS_CELLS  = 5         # eski 3 yetersizdi (~25 cm sismis engel)
+    OCCUPANCY_BLOCKED_THR = 30      # >=30 dolu say (eski 50, fuzzy carto degerlerini kaciriyordu)
     MAX_ACCEL_V         = 0.3
     MAX_ACCEL_W         = 1.0
+    # Replan throttle: collision sonrasi cok hizli replan yapmasin
+    REPLAN_COOLDOWN_S   = 1.5
 
     def __init__(self):
         super().__init__('sentrio_online_navigator')
@@ -202,6 +205,15 @@ class OnlineNavigator(Node):
         elif self.state == self.STATE_COMPLETE:
             self.target_v = 0.0
             self.target_w = 0.0
+            # 30 sn sonra tekrar tara — hocaya net harita verene kadar dene
+            if not hasattr(self, '_complete_started_at') or self._complete_started_at is None:
+                self._complete_started_at = time.time()
+            elif time.time() - self._complete_started_at > 30.0:
+                self._complete_started_at = None
+                self.no_frontier_count = 0
+                self.state = self.STATE_SCANNING
+                self.start_scanning()
+                self.get_logger().info('[FSM] COMPLETE -> SCANNING (yeniden frontier ara)')
 
         # Görsel debug ve velocity smoothing
         self._publish_markers()
@@ -302,12 +314,19 @@ class OnlineNavigator(Node):
             self.start_scanning()
             return
 
+        # Collision recovery — replan cooldown (her tick yeniden plan etmek
+        # CPU yakar ve titreme yaratir)
         if self.check_collision():
             self.target_v = 0.0
             self.target_w = 0.0
-            self.get_logger().warn('[GOAL] Engel — path yeniden planlanacak.')
-            self.current_path = []
-            self.path_idx = 0
+            now = time.time()
+            if not hasattr(self, '_last_collision_t') or self._last_collision_t is None \
+                    or now - self._last_collision_t > self.REPLAN_COOLDOWN_S:
+                self._last_collision_t = now
+                self.get_logger().warn('[GOAL] Engel — path yeniden planlanacak.')
+                self.current_path = []
+                self.path_idx = 0
+                # Tarayicinin yeni veriyle haritayi guncellemesine zaman ver
             return
 
         if not self.current_path or self.path_idx >= len(self.current_path):
@@ -315,8 +334,8 @@ class OnlineNavigator(Node):
                 return
             path = self.plan_astar(self.user_goal)
             if path is None or len(path) < 2:
-                self.get_logger().warn('[GOAL] A* yol bulamadi.')
-                self.user_goal = None
+                self.get_logger().warn('[GOAL] A* yol bulamadi — biraz tara, tekrar dene.')
+                # Hedefi koru, bir sure tara, sonra tekrar dene
                 self.publish_path([])
                 self.state = self.STATE_SCANNING
                 self.start_scanning()
@@ -389,11 +408,15 @@ class OnlineNavigator(Node):
         res = self.grid_info.resolution
         ox = self.grid_info.origin.position.x
         oy = self.grid_info.origin.position.y
+        # A*'ta kullanilan ayni inflate'li grid'i frontier filtreleme icin kullan
+        # boylece frontier'i robot'un fiziksel olarak ulasabilecegi yerlerden sec
+        blocked = self.build_inflated_grid()
 
         frontiers = []
         for y in range(1, h - 1):
             for x in range(1, w - 1):
-                if grid[y, x] != 0:
+                # bos hucre (free) olmali ve robot icin gidilebilir olmali
+                if grid[y, x] != 0 or blocked[y, x]:
                     continue
                 neigh = [grid[y-1,x], grid[y+1,x], grid[y,x-1], grid[y,x+1]]
                 if -1 in neigh:
@@ -404,21 +427,23 @@ class OnlineNavigator(Node):
         if not frontiers:
             return None
 
-        clusters = self.cluster_points(frontiers, res * 5)
-        valid = [c for c in clusters if len(c) >= 3]
+        # Daha sik kume — kucuk frontier'lari da yakala (eski 3 yerine 2)
+        clusters = self.cluster_points(frontiers, res * 4)
+        valid = [c for c in clusters if len(c) >= 2]
         if not valid:
             return None
 
-        # explore_lite-vari skor: küme büyüklüğü * (1/mesafe)
+        # explore_lite skor: cluster_buyuklugu / (mesafe + 1.0) — yakindaki buyuk
+        # frontier'lari tercih et. Mesafe penalty cok agresif olmasin.
         best = None
         best_score = -1.0
         for cluster in valid:
             cx = sum(p[0] for p in cluster) / len(cluster)
             cy = sum(p[1] for p in cluster) / len(cluster)
             d = math.hypot(cx - self.robot_x, cy - self.robot_y)
-            if d < 0.3 or d > 6.0:
+            if d < 0.25 or d > 8.0:
                 continue
-            score = len(cluster) / max(d, 0.5)
+            score = len(cluster) / (d + 1.0)
             if score > best_score:
                 best_score = score
                 best = (cx, cy)
@@ -464,19 +489,26 @@ class OnlineNavigator(Node):
 
     def build_inflated_grid(self):
         grid = self.occupancy_grid
-        obs_mask = grid > 50
+        # Cartographer fuzzy degerleri verir; >=30 olani dolu say (eski 50 yetersizdi).
+        obs_mask = grid >= self.OCCUPANCY_BLOCKED_THR
         unknown_mask = grid == -1
-        blocked = obs_mask | unknown_mask
-
+        # Engelleri inflate et (robot fiziksel yaricapi + safety)
         r = self.ROBOT_RADIUS_CELLS
-        inflated = blocked.copy()
+        inflated_obs = obs_mask.copy()
         for dy in range(-r, r+1):
             for dx in range(-r, r+1):
                 if dx*dx + dy*dy > r*r:
                     continue
-                shifted = np.roll(np.roll(blocked, dy, axis=0), dx, axis=1)
-                inflated |= shifted
-        return inflated
+                shifted = np.roll(np.roll(obs_mask, dy, axis=0), dx, axis=1)
+                inflated_obs |= shifted
+        # Unknown'i sadece minimal sis: 1 hucre tampon (cok katlamak frontier'a
+        # ulasmayi imkansizlastiriyor). Robot dikkatli surup tarayarak ilerler.
+        unknown_inflated = unknown_mask.copy()
+        for dy in range(-1, 2):
+            for dx in range(-1, 2):
+                shifted = np.roll(np.roll(unknown_mask, dy, axis=0), dx, axis=1)
+                unknown_inflated |= shifted
+        return inflated_obs | unknown_inflated
 
     def plan_astar(self, goal_world):
         if self.occupancy_grid is None or self.grid_info is None:
