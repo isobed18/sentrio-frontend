@@ -32,6 +32,7 @@ from sensor_msgs.msg import LaserScan, Imu
 from geometry_msgs.msg import Twist, PoseStamped
 from std_msgs.msg import Bool, String, ColorRGBA
 from visualization_msgs.msg import Marker, MarkerArray
+from tf2_ros import Buffer, TransformListener, LookupException, ConnectivityException, ExtrapolationException
 import numpy as np
 import math
 import time
@@ -56,17 +57,17 @@ class OnlineNavigator(Node):
 
     # Hareket parametreleri
     SCAN_DURATION       = 8.0
-    COLLISION_DISTANCE  = 0.30      # eski 0.22 yetersizdi (range_min + tampon)
+    COLLISION_DISTANCE  = 0.22      # range_min(0.15) + 7cm tampon, sim self-occlusion'a karsi sikistirildi
+    COLLISION_MIN_VALID = 0.20      # bu altindaki okumalar lidar self-occlusion sayilir
     DRIVE_SPEED         = 0.13
     TURN_SPEED          = 0.5
     GOAL_TOLERANCE      = 0.18
-    FINAL_GOAL_TOLERANCE = 0.22
-    NO_FRONTIER_STREAK  = 10        # eski 4 cok erken COMPLETE'e dusurmustu
-    ROBOT_RADIUS_CELLS  = 5         # eski 3 yetersizdi (~25 cm sismis engel)
-    OCCUPANCY_BLOCKED_THR = 30      # >=30 dolu say (eski 50, fuzzy carto degerlerini kaciriyordu)
+    FINAL_GOAL_TOLERANCE = 0.25
+    NO_FRONTIER_STREAK  = 10
+    ROBOT_RADIUS_CELLS  = 5         # 25mm/cell × 5 = 125 mm sismis (chassis ~90mm yarcap + safety)
+    OCCUPANCY_BLOCKED_THR = 30
     MAX_ACCEL_V         = 0.3
     MAX_ACCEL_W         = 1.0
-    # Replan throttle: collision sonrasi cok hizli replan yapmasin
     REPLAN_COOLDOWN_S   = 1.5
 
     def __init__(self):
@@ -115,6 +116,12 @@ class OnlineNavigator(Node):
         self.create_subscription(Odometry,      '/odom',         self.odom_cb,  10)
         self.create_subscription(String,        '/mode',         self.mode_cb,  10)
         self.create_subscription(PoseStamped,   '/goal_pose',    self.goal_cb,  10)
+
+        # TF buffer (Cartographer'in map->base_footprint TF'ini izlemek icin)
+        # Robot dunya pozunu /odom yerine map frame'den okuyacak
+        self.tf_buffer   = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=True)
+        self.have_map_tf = False
 
         # 10 Hz FSM
         self.timer = self.create_timer(0.1, self.fsm_loop)
@@ -171,7 +178,24 @@ class OnlineNavigator(Node):
         self.path_idx = 0
 
     # ─── FSM ──────────────────────────────────────────────────────────────
+    def _update_pose_from_tf(self):
+        """Cartographer'in map->base_footprint TF'inden robot dunya pozunu al.
+        TF yoksa /odom callback'inden gelen pos'u kullan (fallback)."""
+        try:
+            t = self.tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+            self.robot_x = t.transform.translation.x
+            self.robot_y = t.transform.translation.y
+            q = t.transform.rotation
+            self.robot_yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
+            self.have_map_tf = True
+        except (LookupException, ConnectivityException, ExtrapolationException):
+            # TF yok — /odom fallback (have_odom True ise odom_cb pose'u set eder)
+            pass
+
     def fsm_loop(self):
+        # Robot pozunu MAP frame'den oku (Cartographer SLAM cikarsi)
+        self._update_pose_from_tf()
+
         if self.mode != "AUTO":
             self.target_v = 0.0
             self.target_w = 0.0
@@ -488,27 +512,21 @@ class OnlineNavigator(Node):
         return (ox + (gx + 0.5) * res, oy + (gy + 0.5) * res)
 
     def build_inflated_grid(self):
+        """Sadece BILINEN dolu engelleri robot yaricapi kadar sis.
+        Unknown (-1) hucreler A* icin BLOCKED DEGIL — bilinmeyene gidip orada
+        tarama yapip frontier kesfi yapsin. Gercek-zamanli collision check
+        (check_collision) lidar ile fiziksel guvenlik saglar."""
         grid = self.occupancy_grid
-        # Cartographer fuzzy degerleri verir; >=30 olani dolu say (eski 50 yetersizdi).
         obs_mask = grid >= self.OCCUPANCY_BLOCKED_THR
-        unknown_mask = grid == -1
-        # Engelleri inflate et (robot fiziksel yaricapi + safety)
         r = self.ROBOT_RADIUS_CELLS
-        inflated_obs = obs_mask.copy()
+        inflated = obs_mask.copy()
         for dy in range(-r, r+1):
             for dx in range(-r, r+1):
                 if dx*dx + dy*dy > r*r:
                     continue
                 shifted = np.roll(np.roll(obs_mask, dy, axis=0), dx, axis=1)
-                inflated_obs |= shifted
-        # Unknown'i sadece minimal sis: 1 hucre tampon (cok katlamak frontier'a
-        # ulasmayi imkansizlastiriyor). Robot dikkatli surup tarayarak ilerler.
-        unknown_inflated = unknown_mask.copy()
-        for dy in range(-1, 2):
-            for dx in range(-1, 2):
-                shifted = np.roll(np.roll(unknown_mask, dy, axis=0), dx, axis=1)
-                unknown_inflated |= shifted
-        return inflated_obs | unknown_inflated
+                inflated |= shifted
+        return inflated
 
     def plan_astar(self, goal_world):
         if self.occupancy_grid is None or self.grid_info is None:
@@ -646,11 +664,10 @@ class OnlineNavigator(Node):
         # Sadece ön ±30° (n/12 her tarafta)
         front_end = max(1, n // 12)
         back_start = n - n // 12
-        # range_min + 5cm altı = robot kendi gövdesi/sensör paraziti, ignore
-        min_valid = (self.last_scan.range_min if self.last_scan.range_min > 0 else 0.15) + 0.05
+        # COLLISION_MIN_VALID altindaki okumalar = robot kendi govdesi / sensor paraziti
         for i in list(range(0, front_end)) + list(range(back_start, n)):
             r = ranges[i]
-            if min_valid < r < self.COLLISION_DISTANCE:
+            if self.COLLISION_MIN_VALID < r < self.COLLISION_DISTANCE:
                 return True
         return False
 

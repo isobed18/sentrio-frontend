@@ -1,0 +1,136 @@
+<?xml version="1.0"?>
+<!--
+SENTRIO Challenge World — gercek frontier exploration testi icin tasarlandi
+
+Layout (4x4 m dis duvar + 2 ic duvar):
+  N (+y) ↑
+  +-----------------+   y=+2.0
+  |       . . . . . |
+  |       .         |   <- iç duvar A: x=0.5, y∈[+2.0, -0.5]
+  |    R  .  T      |
+  |    *  .  .      |   * = robot spawn (-1.5, -1.5) GUNEY-BATI kose
+  |       . . . . . |   T = test goal alanlari
+  | E1.... . E2     |   <- iç duvar B: y=-0.8, x∈[-2.0, +0.5]
+  |    .            |
+  +-----------------+   y=-2.0
+  x=-2.0           x=+2.0
+
+  Robot kose'den baslayinca:
+    - Sadece guney + bati duvarini gorur
+    - Kuzey ve dogu duvarlari iç duvar B tarafindan blokli
+    - Dogu (yari) = ic duvar A ile ayrilir, gizli alan kalir
+  Bu sayede gercek "keşfe ihtiyac duyan" senaryoyu zorlar.
+
+  Engeller (her bolgede 1):
+    - E1: silindir, batinin guney duvarinin yaninda
+    - E2: kutu, ic duvar B'nin saginda
+    - Bonus: dogu bolgede son nokta engeli
+-->
+<sdf version="1.10">
+  <world name="sentrio_challenge">
+
+    <physics name="1ms" type="ode">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system"           name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system"     name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-contact-system"           name="gz::sim::systems::Contact"/>
+
+    <gravity>0 0 -9.8</gravity>
+
+    <light type="directional" name="sun">
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse>
+      <specular>0.5 0.5 0.5 1</specular>
+      <direction>-0.3 -0.5 -1</direction>
+    </light>
+
+    <!-- ZEMIN -->
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="c">
+          <geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+          <surface>
+            <friction><ode><mu>1.0</mu><mu2>1.0</mu2></ode></friction>
+            <contact><ode><kp>1000000</kp><kd>100</kd></ode></contact>
+          </surface>
+        </collision>
+        <visual name="v">
+          <geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+          <material><ambient>0.4 0.4 0.4 1</ambient><diffuse>0.55 0.55 0.55 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- DIS DUVARLAR (4x4 m oda) -->
+    <model name="wall_n"><static>true</static><pose>0 2.0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>4.2 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>4.2 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="wall_s"><static>true</static><pose>0 -2.0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>4.2 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>4.2 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="wall_e"><static>true</static><pose>2.0 0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 4.0 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 4.0 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="wall_w"><static>true</static><pose>-2.0 0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 4.0 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 4.0 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- IC DUVAR A: dikey, x=+0.5, y=[+2.0..-0.5] = uzunluk 2.5m -->
+    <!-- robot kuzey-doguya gectiginde dolanir, gizli alan dogu yarisindadir -->
+    <model name="inner_wall_a"><static>true</static><pose>0.5 0.75 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 2.5 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 2.5 1.0</size></box></geometry>
+          <material><diffuse>0.6 0.6 0.65 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- IC DUVAR B: yatay, y=-0.8, x=[-2.0..+0.5] = uzunluk 2.5m, gucenyi 0.7m gecit birakir -->
+    <!-- robot guney-batidan kuzeye gecmek icin dogudan dolanir -->
+    <model name="inner_wall_b"><static>true</static><pose>-0.75 -0.8 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>2.5 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>2.5 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.6 0.6 0.65 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- ENGEL E1: kutu, batinin guneyinde -->
+    <model name="obs_box_sw"><static>true</static><pose>-1.4 -1.4 0.15 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.3 0.3 0.3</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.3 0.3 0.3</size></box></geometry>
+          <material><diffuse>0.9 0.4 0.1 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- ENGEL E2: silindir, ic duvar B'nin GUNEY tarafinda -->
+    <model name="obs_cyl_se"><static>true</static><pose>1.0 -1.4 0.20 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><cylinder><radius>0.15</radius><length>0.4</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.15</radius><length>0.4</length></cylinder></geometry>
+          <material><diffuse>0.4 0.7 0.1 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- ENGEL E3: kapan kutu, dogu yarisinin guneyinde — robot oradan gecmek isterse koniyak ayar gerek -->
+    <model name="obs_box_e"><static>true</static><pose>1.5 0.5 0.15 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.25 0.25 0.3</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.25 0.25 0.3</size></box></geometry>
+          <material><diffuse>0.1 0.5 0.9 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- ENGEL E4: kuzey-bati silindir, robot oraya gittiginde dolansin -->
+    <model name="obs_cyl_nw"><static>true</static><pose>-1.0 1.0 0.20 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><cylinder><radius>0.12</radius><length>0.4</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.12</radius><length>0.4</length></cylinder></geometry>
+          <material><diffuse>0.7 0.2 0.7 1</diffuse></material></visual></link>
+    </model>
+
+  </world>
+</sdf>

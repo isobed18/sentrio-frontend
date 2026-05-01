@@ -52,10 +52,17 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 // SABİTLER
 // ═══════════════════════════════════════════════════════════════════════════════
-#define WIFI_SSID      "VODAFONE_4601"
-#define WIFI_PASS      "55au625.alt"
-#define AGENT_IP       "10.86.223.244"
-#define AGENT_PORT     8888
+// WiFi/Agent ayarlari ayri dosyada (wifi_config.h, .gitignore'da).
+// Yoksa wifi_config.h.example'i kopyala, kendi degerlerinle doldur.
+#if __has_include("wifi_config.h")
+  #include "wifi_config.h"
+#else
+  #warning "wifi_config.h yok — wifi_config.h.example dosyasini kopyalayin"
+  #define WIFI_SSID      "FILL_ME"
+  #define WIFI_PASS      "FILL_ME"
+  #define AGENT_IP       "192.168.1.100"
+  #define AGENT_PORT     8888
+#endif
 
 // Half-step modunda 28BYJ-48 = 4096 step / tur. STEP_DELAY_US 3000 -> 333 Hz step,
 // tur süresi ~12.3 sn. Wave drive'a göre %50 daha çok tork, çok daha pürüzsüz.

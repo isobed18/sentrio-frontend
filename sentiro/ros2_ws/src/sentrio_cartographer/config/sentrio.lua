@@ -10,7 +10,10 @@ options = {
   trajectory_builder = TRAJECTORY_BUILDER,
   map_frame = "map",
   tracking_frame = "imu_link",
-  published_frame = "base_link",
+  -- base_footprint URDF kokunun ust frame'i; bu sayede map->odom->base_footprint
+  -- ->base_link->lidar tam zincir kurulur, navigator TF lookup ile robot
+  -- pozunu MAP frame'de okuyabilir.
+  published_frame = "base_footprint",
   odom_frame = "odom",
   provide_odom_frame = true,
   publish_frame_projected_to_2d = true,
@@ -38,10 +41,13 @@ MAP_BUILDER.num_background_threads = 4   -- PC'nin gucunu kullan (4 thread)
 -- ─── TRAJECTORY BUILDER (her tarama nasil islenir) ──────────────────────
 TRAJECTORY_BUILDER_2D.num_accumulated_range_data = 1
 
--- LiDAR sensor ayarlari (TFMini Plus: 0.15-8m)
+-- LiDAR ayarlari — TFMini Plus 8m'ye kadar gorur ama gercek odalarda
+-- duvar yansimasi/parazit nedeniyle 2.5-3m'den sonra guvenilir degil.
+-- Bu sinir ayni zamanda frontier kesif zorunlulugu yaratir
+-- (robot tek noktada tum odayi gormesin, hareket etsin).
 TRAJECTORY_BUILDER_2D.min_range = 0.15
-TRAJECTORY_BUILDER_2D.max_range = 8.0
-TRAJECTORY_BUILDER_2D.missing_data_ray_length = 4.0
+TRAJECTORY_BUILDER_2D.max_range = 2.5
+TRAJECTORY_BUILDER_2D.missing_data_ray_length = 2.0
 
 -- Adaptive voxel filter: yuksek yogunluklu nokta dagilim, daha tutarli match
 TRAJECTORY_BUILDER_2D.adaptive_voxel_filter.max_length = 0.3

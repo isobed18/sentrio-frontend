@@ -1,0 +1,26 @@
+// ════════════════════════════════════════════════════════════════════════
+// SENTRIO WiFi & micro-ROS Agent Konfigurasyonu — ORNEK SABLON
+// ════════════════════════════════════════════════════════════════════════
+// Bu dosyayi 'wifi_config.h' olarak kopyalayin ve kendi degerlerinizi
+// girin. wifi_config.h .gitignore'da, asla commitlenmez.
+//
+// Adim:
+//   1. Bu dosyayi 'wifi_config.h' olarak kopyala
+//   2. SSID/PASS ile WiFi modeminizi yazin
+//   3. AGENT_IP'ye micro-ros-agent calistiran bilgisayarinizin IP'sini yazin
+//      (Linux: 'hostname -I' veya 'ip a', Windows: 'ipconfig')
+//   4. Arduino IDE'de Upload
+// ════════════════════════════════════════════════════════════════════════
+
+#ifndef WIFI_CONFIG_H
+#define WIFI_CONFIG_H
+
+// WiFi modeminiz
+#define WIFI_SSID      "EV_WIFI"
+#define WIFI_PASS      "modem_sifresi"
+
+// micro-ros-agent calisan PC/WSL Linux IP'si
+#define AGENT_IP       "192.168.1.100"
+#define AGENT_PORT     8888
+
+#endif // WIFI_CONFIG_H

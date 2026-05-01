@@ -288,17 +288,31 @@ let lastRobotMode = "ONLINE";
 // Subscriptions
 mapTopic.subscribe((msg) => { mapData = msg; drawMap(); });
 
-odomTopic.subscribe((msg) => {
-    robotPose.x = msg.pose.pose.position.x;
-    robotPose.y = msg.pose.pose.position.y;
-    const q = msg.pose.pose.orientation;
+// Robot konumu MAP frame'den (Cartographer SLAM cikarsi). /odom kullanmiyoruz
+// cunku /odom spawn-relative (sim ground truth) ve harita ile uyumsuz.
+// TFClient map -> base_footprint dinler ve robot gercekte haritada nerede
+// gorunuyorsa orada robot isareti cizilir.
+const tfClient = new ROSLIB.TFClient({
+    ros: ros,
+    fixedFrame: 'map',
+    angularThres: 0.005,
+    transThres: 0.005,
+    rate: 20.0
+});
+tfClient.subscribe('base_footprint', (tf) => {
+    robotPose.x = tf.translation.x;
+    robotPose.y = tf.translation.y;
+    const q = tf.rotation;
     robotPose.yaw = Math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z));
-    // mm hassasiyet (proje gereksinimi)
     document.getElementById('posX').textContent   = (robotPose.x*1000).toFixed(0) + ' mm';
     document.getElementById('posY').textContent   = (robotPose.y*1000).toFixed(0) + ' mm';
     document.getElementById('posYaw').textContent = (robotPose.yaw * 180 / Math.PI).toFixed(1) + '°';
     drawMap();
 });
+
+// /odom hala dinleniyor — debug icin (SADECE bilgilendirme amacli, robot
+// pozu olarak kullanmiyoruz)
+odomTopic.subscribe((msg) => { /* debug only */ });
 
 imuTopic.subscribe((msg) => {
     document.getElementById('imuGx').textContent = msg.angular_velocity.x.toFixed(2);

@@ -41,36 +41,42 @@ def generate_launch_description():
     pkg_carto = get_package_share_directory('sentrio_cartographer')
     pkg_ros_gz_sim = get_package_share_directory('ros_gz_sim')
 
-    world_file = os.path.join(pkg_sim, 'worlds', 'empty_room.sdf')
     urdf_xacro = os.path.join(pkg_sim, 'urdf', 'sentrio.urdf.xacro')
     bridge_cfg = os.path.join(pkg_sim, 'config', 'bridge.yaml')
     carto_cfg  = os.path.join(pkg_carto, 'config')
 
-    headless  = LaunchConfiguration('headless')
-    mode      = LaunchConfiguration('mode')
-    spawn_x   = LaunchConfiguration('x')
-    spawn_y   = LaunchConfiguration('y')
-    spawn_yaw = LaunchConfiguration('yaw')
+    headless        = LaunchConfiguration('headless')
+    mode            = LaunchConfiguration('mode')
+    spawn_x         = LaunchConfiguration('x')
+    spawn_y         = LaunchConfiguration('y')
+    spawn_yaw       = LaunchConfiguration('yaw')
+    world_name      = LaunchConfiguration('world')
+    realistic_scan  = LaunchConfiguration('realistic_scan')
 
     declare_args = [
         DeclareLaunchArgument('headless', default_value='false',
-                              description='Set true to run gz sim without GUI'),
+                              description='gz sim GUI olmadan calistir (server only)'),
         DeclareLaunchArgument('mode', default_value='online',
                               description='online | offline | manual'),
+        DeclareLaunchArgument('world', default_value='challenge_room',
+                              description='empty_room | challenge_room (frontier kesif testi)'),
+        DeclareLaunchArgument('realistic_scan', default_value='false',
+                              description='true: gz lidar ESP32 stop-and-go gibi 12s/tur publish eder'),
+        # Spawn 0,0 (gz odom relative origin) — challenge_room ic duvarlar zaten kesif zorlar
         DeclareLaunchArgument('x',   default_value='0.0'),
         DeclareLaunchArgument('y',   default_value='0.0'),
         DeclareLaunchArgument('yaw', default_value='0.0'),
     ]
+    # World dosya yolu — runtime'da arg'a gore secilir
+    from launch.substitutions import PathJoinSubstitution
+    world_file = PathJoinSubstitution([pkg_sim, 'worlds', [world_name, '.sdf']])
 
     # ── 1. gz sim ─────────────────────────────────────────────────────
-    gz_args_normal = ['-r ', '-v 3 ', world_file, ' --render-engine ogre2']
-    gz_args_headless = ['-r ', '-s ', '-v 3 ', world_file, ' --render-engine ogre2']
-
     gz_sim_normal = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(pkg_ros_gz_sim, 'launch', 'gz_sim.launch.py')),
         launch_arguments={
-            'gz_args': gz_args_normal,
+            'gz_args': ['-r -v 3 ', world_file, ' --render-engine ogre2'],
             'on_exit_shutdown': 'true',
         }.items(),
         condition=LaunchConfigurationEquals('headless', 'false'),
@@ -79,7 +85,7 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(
             os.path.join(pkg_ros_gz_sim, 'launch', 'gz_sim.launch.py')),
         launch_arguments={
-            'gz_args': gz_args_headless,
+            'gz_args': ['-r -s -v 3 ', world_file, ' --render-engine ogre2'],
             'on_exit_shutdown': 'true',
         }.items(),
         condition=LaunchConfigurationEquals('headless', 'true'),

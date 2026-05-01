@@ -127,16 +127,25 @@ export default function MapCanvas({ ros, connectionState, addLog }) {
     })
     topics.push(mapT)
 
-    const odomT = new ROSLIB.Topic({ ros, name: '/odom', messageType: 'nav_msgs/Odometry', throttle_rate: 100 })
-    odomT.subscribe((msg) => {
-      const p = msg.pose.pose.position
-      const q = msg.pose.pose.orientation
-      const yaw = Math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
-      stateRef.current.odom = { x: p.x, y: p.y, yaw }
-      setRobotPose({ x: p.x, y: p.y, yaw })
+    // Robot konumu MAP frame'den (Cartographer SLAM cikarsi).
+    // /odom kullanmiyoruz — spawn-relative (sim ground truth), harita ile uyumsuz.
+    // TFClient map -> base_footprint robot'u haritada gercekte nerede
+    // gosterildiyse orada cizmemizi saglar.
+    const tfClient = new ROSLIB.TFClient({
+      ros, fixedFrame: 'map',
+      angularThres: 0.005, transThres: 0.005, rate: 20.0
+    })
+    tfClient.subscribe('base_footprint', (tf) => {
+      const yaw = Math.atan2(
+        2*(tf.rotation.w*tf.rotation.z + tf.rotation.x*tf.rotation.y),
+        1 - 2*(tf.rotation.y*tf.rotation.y + tf.rotation.z*tf.rotation.z)
+      )
+      stateRef.current.odom = { x: tf.translation.x, y: tf.translation.y, yaw }
+      setRobotPose({ x: tf.translation.x, y: tf.translation.y, yaw })
       draw()
     })
-    topics.push(odomT)
+    // Cleanup'ta tfClient'i durdurmak gerekirse — roslibjs API'si bunu otomatik yapar
+    // useEffect cleanup'ta unsubscribe gerekmez (TFClient internal handler'i temizler)
 
     const krokiT = new ROSLIB.Topic({ ros, name: '/kroki_ready', messageType: 'std_msgs/String' })
     krokiT.subscribe((msg) => {
