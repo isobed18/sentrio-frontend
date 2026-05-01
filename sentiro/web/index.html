@@ -213,9 +213,23 @@
             <div class="card-title">Tarama / Yol</div>
             <div class="scan-info">
                 <div class="scan-info-item"><span class="scan-info-label">Tarama</span><span class="scan-info-value" id="scanCount">0</span></div>
-                <div class="scan-info-item"><span class="scan-info-label">Yol Uzunluğu</span><span class="scan-info-value" id="pathLenM">0.00 m</span></div>
+                <div class="scan-info-item"><span class="scan-info-label">Yol Uzunluğu</span><span class="scan-info-value" id="pathLenM">0 mm</span></div>
                 <div class="scan-info-item"><span class="scan-info-label">Hedef X</span><span class="scan-info-value" id="goalX">-</span></div>
                 <div class="scan-info-item"><span class="scan-info-label">Hedef Y</span><span class="scan-info-value" id="goalY">-</span></div>
+            </div>
+        </div>
+
+        <!-- KROKİ ÇIKTI -->
+        <div class="card" id="krokiCard" style="display:none;">
+            <div class="card-title">📐 Final Kroki</div>
+            <div class="scan-info" style="margin-bottom:8px;">
+                <div class="scan-info-item"><span class="scan-info-label">Genişlik</span><span class="scan-info-value" id="krokiW">-</span></div>
+                <div class="scan-info-item"><span class="scan-info-label">Yükseklik</span><span class="scan-info-value" id="krokiH">-</span></div>
+                <div class="scan-info-item" style="grid-column: 1 / -1;"><span class="scan-info-label">Alan</span><span class="scan-info-value" id="krokiArea">-</span></div>
+            </div>
+            <div class="btn-group">
+                <button class="btn btn-auto" onclick="saveKroki()">💾 Manuel Kaydet</button>
+                <button class="btn btn-manual" onclick="downloadKrokiInfo()">⬇ Bilgi (JSON)</button>
             </div>
         </div>
 
@@ -279,8 +293,9 @@ odomTopic.subscribe((msg) => {
     robotPose.y = msg.pose.pose.position.y;
     const q = msg.pose.pose.orientation;
     robotPose.yaw = Math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z));
-    document.getElementById('posX').textContent   = robotPose.x.toFixed(3);
-    document.getElementById('posY').textContent   = robotPose.y.toFixed(3);
+    // mm hassasiyet (proje gereksinimi)
+    document.getElementById('posX').textContent   = (robotPose.x*1000).toFixed(0) + ' mm';
+    document.getElementById('posY').textContent   = (robotPose.y*1000).toFixed(0) + ' mm';
     document.getElementById('posYaw').textContent = (robotPose.yaw * 180 / Math.PI).toFixed(1) + '°';
     drawMap();
 });
@@ -343,16 +358,46 @@ robotModeTopic.subscribe((msg) => {
 
 pathTopic.subscribe((msg) => {
     plannedPath = msg.poses || [];
-    // Yol uzunluğunu hesapla
+    // Yol uzunluğunu hesapla — mm hassasiyet
     let len = 0;
     for (let i = 1; i < plannedPath.length; i++) {
         const a = plannedPath[i-1].pose.position;
         const b = plannedPath[i].pose.position;
         len += Math.hypot(b.x - a.x, b.y - a.y);
     }
-    document.getElementById('pathLenM').textContent = len.toFixed(2) + ' m';
+    document.getElementById('pathLenM').textContent = (len*1000).toFixed(0) + ' mm';
     drawMap();
 });
+
+// Kroki yayinlandiginda UI guncelle
+const krokiTopic = new ROSLIB.Topic({ ros, name: '/kroki_ready', messageType: 'std_msgs/String' });
+let lastKroki = null;
+krokiTopic.subscribe((msg) => {
+    try {
+        const data = JSON.parse(msg.data);
+        lastKroki = data;
+        document.getElementById('krokiCard').style.display = 'block';
+        document.getElementById('krokiW').textContent = data.width_mm + ' mm';
+        document.getElementById('krokiH').textContent = data.height_mm + ' mm';
+        document.getElementById('krokiArea').textContent = data.area_m2.toFixed(3) + ' m²';
+        addLog(`📐 Kroki üretildi: ${data.width_mm}×${data.height_mm} mm — ${data.png_path}`, 'success');
+    } catch (e) {}
+});
+
+// Manuel kroki tetikleyici
+const saveKrokiPub = new ROSLIB.Topic({ ros, name: '/save_kroki', messageType: 'std_msgs/Empty' });
+function saveKroki() {
+    saveKrokiPub.publish(new ROSLIB.Message({}));
+    addLog('Manuel kroki tetiği gönderildi', 'info');
+}
+function downloadKrokiInfo() {
+    if (!lastKroki) { addLog('Henüz kroki üretilmedi', 'warn'); return; }
+    const blob = new Blob([JSON.stringify(lastKroki, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'sentrio_kroki_info.json'; a.click();
+    URL.revokeObjectURL(url);
+}
 
 // ═════════════════════════════════════════════════════════════════════
 // Harita Çizimi
@@ -459,15 +504,15 @@ canvas.addEventListener('mousedown', (event) => {
     const w = pixelToWorld(px, py);
     if (!w) return;
     goalPoint = { x: w.wx, y: w.wy };
-    document.getElementById('goalX').textContent = w.wx.toFixed(2);
-    document.getElementById('goalY').textContent = w.wy.toFixed(2);
+    document.getElementById('goalX').textContent = (w.wx*1000).toFixed(0) + ' mm';
+    document.getElementById('goalY').textContent = (w.wy*1000).toFixed(0) + ' mm';
 
     const goalMsg = new ROSLIB.Message({
         header: { frame_id: 'map', stamp: { sec: Math.floor(Date.now()/1000), nanosec: 0 } },
         pose:   { position: { x: w.wx, y: w.wy, z: 0.0 }, orientation: { x:0, y:0, z:0, w:1 } }
     });
     goalPub.publish(goalMsg);
-    addLog(`Hedef: (${w.wx.toFixed(2)}, ${w.wy.toFixed(2)}) m`, 'success');
+    addLog(`Hedef: (${(w.wx*1000).toFixed(0)}, ${(w.wy*1000).toFixed(0)}) mm`, 'success');
     drawMap();
 });
 

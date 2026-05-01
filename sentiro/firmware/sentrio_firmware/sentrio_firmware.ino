@@ -79,6 +79,9 @@
 #define WANDER_TURN_SPEED      0.6f
 #define VFH_NUM_SECTORS        16
 #define VFH_BLOCK_THRESHOLD_M  0.45f    // bu uzaklığın altı engel sayılır
+#define WANDER_HISTORY_LEN     5        // son N secim takibi
+#define WANDER_OPEN_VARIANCE   0.15f    // bu altinda variance -> robot acik alanda
+#define WANDER_OPEN_MIN_M      1.5f     // acik alanda max acikLik bu uzerindeyse rastgele sec
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // GLOBAL NESNELER
@@ -129,6 +132,11 @@ WanderPhase wander_phase = WP_IDLE;
 unsigned long wander_phase_started = 0;
 float wander_target_speed_l = 0.0f;
 float wander_target_speed_r = 0.0f;
+// "Merkezde takilma" tespiti — son N taramada secilen sektor + max acikLik
+int   wander_recent_sectors[WANDER_HISTORY_LEN];
+float wander_recent_open[WANDER_HISTORY_LEN];
+int   wander_recent_count = 0;
+int   wander_recent_idx   = 0;
 
 // L0 acil durdurma latch'i (iki taraf da set edebilir)
 volatile bool emergency_latch = false;
@@ -369,15 +377,70 @@ int find_best_sector_from_pub_ranges() {
     if (r > 0.05f && r < sector_min[sec]) sector_min[sec] = r;
   }
 
-  // En yüksek "açıklık" değerine sahip sektörü seç. Eşik altı sektörleri
-  // tamamen ele;  hepsi engelse -1 dön.
-  int best = -1;
-  float best_open = 0.0f;
+  // Acik sektorleri topla (engel olmayanlar)
+  int  open_secs[VFH_NUM_SECTORS];
+  int  open_count = 0;
+  float max_open = 0.0f;
+  int   best_normal = -1;
+  float best_open_v = 0.0f;
   for (int s = 0; s < VFH_NUM_SECTORS; s++) {
-    if (sector_min[s] < VFH_BLOCK_THRESHOLD_M) continue;
-    if (sector_min[s] > best_open) { best_open = sector_min[s]; best = s; }
+    if (sector_min[s] >= VFH_BLOCK_THRESHOLD_M) {
+      open_secs[open_count++] = s;
+      if (sector_min[s] > max_open) max_open = sector_min[s];
+      if (sector_min[s] > best_open_v) { best_open_v = sector_min[s]; best_normal = s; }
+    }
   }
-  return best;
+  if (open_count == 0) return -1;  // tamami engel — caller 180 doner
+
+  // ─── "Merkezde takilma" tespiti (sim ile bire bir) ──────────────────
+  // Son N taramada da etrafin ayni acikligi ise — robot ortadayim, kesife
+  // ihtiyac var: rastgele sektor sec, son sektor haric
+  bool stuck_in_open_space = false;
+  if (wander_recent_count >= WANDER_HISTORY_LEN) {
+    float sum = 0.0f;
+    for (int i = 0; i < WANDER_HISTORY_LEN; i++) sum += wander_recent_open[i];
+    float avg = sum / WANDER_HISTORY_LEN;
+    float var = 0.0f;
+    for (int i = 0; i < WANDER_HISTORY_LEN; i++) {
+      float d = wander_recent_open[i] - avg;
+      var += d * d;
+    }
+    var /= WANDER_HISTORY_LEN;
+    if (var < WANDER_OPEN_VARIANCE && max_open > WANDER_OPEN_MIN_M) {
+      stuck_in_open_space = true;
+    }
+  }
+
+  int chosen;
+  if (stuck_in_open_space) {
+    // Son secilen sektor haric rastgele
+    int last_sec = wander_recent_count > 0
+      ? wander_recent_sectors[(wander_recent_idx - 1 + WANDER_HISTORY_LEN) % WANDER_HISTORY_LEN]
+      : -1;
+    int candidates[VFH_NUM_SECTORS];
+    int cn = 0;
+    for (int i = 0; i < open_count; i++) {
+      if (open_secs[i] != last_sec) candidates[cn++] = open_secs[i];
+    }
+    if (cn == 0) {
+      // hepsi son sektorle ayni — sadece open_secs'ten al
+      chosen = open_secs[esp_random() % open_count];
+    } else {
+      chosen = candidates[esp_random() % cn];
+    }
+    Serial.print("[WANDER] Merkez/acik alan -> rastgele sektor ");
+    Serial.println(chosen);
+  } else {
+    chosen = best_normal;
+  }
+
+  // Tarihce guncelle
+  wander_recent_sectors[wander_recent_idx] = chosen;
+  wander_recent_open[wander_recent_idx]    = max_open;
+  wander_recent_idx = (wander_recent_idx + 1) % WANDER_HISTORY_LEN;
+  if (wander_recent_count < WANDER_HISTORY_LEN) wander_recent_count++;
+
+  return chosen;
 }
 
 void wander_kick_off() {

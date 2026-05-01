@@ -11,6 +11,8 @@ export default function MapCanvas({ ros, connectionState, addLog }) {
   const [navState, setNavState] = useState({ state: '—', has_goal: false, scan_count: 0 })
   const [goalDisplay, setGoalDisplay] = useState(null)
   const [pathLength, setPathLength] = useState(0)
+  const [robotPose, setRobotPose] = useState({ x: 0, y: 0, yaw: 0 })
+  const [kroki, setKroki] = useState(null)
 
   // Render durumunu ref'lerde tutuyoruz, böylece her topic geldiğinde re-render gerekmiyor.
   const stateRef = useRef({
@@ -129,13 +131,22 @@ export default function MapCanvas({ ros, connectionState, addLog }) {
     odomT.subscribe((msg) => {
       const p = msg.pose.pose.position
       const q = msg.pose.pose.orientation
-      stateRef.current.odom = {
-        x: p.x, y: p.y,
-        yaw: Math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z)),
-      }
+      const yaw = Math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
+      stateRef.current.odom = { x: p.x, y: p.y, yaw }
+      setRobotPose({ x: p.x, y: p.y, yaw })
       draw()
     })
     topics.push(odomT)
+
+    const krokiT = new ROSLIB.Topic({ ros, name: '/kroki_ready', messageType: 'std_msgs/String' })
+    krokiT.subscribe((msg) => {
+      try {
+        const d = JSON.parse(msg.data)
+        setKroki(d)
+        addLog(`Kroki üretildi: ${d.width_mm}×${d.height_mm} mm`, 'success')
+      } catch (e) {}
+    })
+    topics.push(krokiT)
 
     const pathT = new ROSLIB.Topic({ ros, name: '/planned_path', messageType: 'nav_msgs/Path' })
     pathT.subscribe((msg) => {
@@ -243,19 +254,45 @@ export default function MapCanvas({ ros, connectionState, addLog }) {
     return { cls: '' }
   })()
 
+  // Manuel kroki tetik
+  const saveKroki = useCallback(() => {
+    if (!ros) return
+    const pub = new ROSLIB.Topic({ ros, name: '/save_kroki', messageType: 'std_msgs/Empty' })
+    pub.publish(new ROSLIB.Message({}))
+    addLog('Manuel kroki tetiği gönderildi', 'info')
+  }, [ros, addLog])
+
+  const downloadKroki = useCallback(() => {
+    if (!kroki) return
+    const blob = new Blob([JSON.stringify(kroki, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'sentrio_kroki.json'
+    a.click()
+    URL.revokeObjectURL(url)
+  }, [kroki])
+
   return (
     <div className="map-wrapper" ref={containerRef}>
       <div className="map-overlay-bar">
         <span className={`map-pill ${modeBadge.cls}`}>● {modeBadge.txt}</span>
         <span className={`map-pill ${stateBadge.cls}`}>{navState.state}</span>
+        <span className="map-pill">📍 {(robotPose.x*1000).toFixed(0)}, {(robotPose.y*1000).toFixed(0)} mm</span>
         {goalDisplay && (
           <span className="map-pill map-pill-goal">
-            🎯 {goalDisplay.x.toFixed(2)}, {goalDisplay.y.toFixed(2)} m
+            🎯 {(goalDisplay.x*1000).toFixed(0)}, {(goalDisplay.y*1000).toFixed(0)} mm
           </span>
         )}
         {pathLength > 0 && (
-          <span className="map-pill map-pill-path">📏 {pathLength.toFixed(2)} m</span>
+          <span className="map-pill map-pill-path">📏 {(pathLength*1000).toFixed(0)} mm</span>
         )}
+        {kroki && (
+          <span className="map-pill map-pill-kroki" onClick={downloadKroki} style={{cursor:'pointer'}}>
+            📐 {kroki.width_mm}×{kroki.height_mm} mm — indir
+          </span>
+        )}
+        <button onClick={saveKroki} className="map-kroki-btn">💾 Kroki Kaydet</button>
       </div>
       <div className="map-hint mono">🎯 Haritaya tıkla → robot oraya gitsin (A* ile)</div>
       <div className="map-canvas-container">

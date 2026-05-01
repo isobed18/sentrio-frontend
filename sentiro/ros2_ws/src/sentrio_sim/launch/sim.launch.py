@@ -141,7 +141,8 @@ def generate_launch_description():
         package='cartographer_ros', executable='cartographer_occupancy_grid_node',
         name='occupancy_grid_node', output='screen',
         parameters=[{'use_sim_time': True}],
-        arguments=['-resolution', '0.05', '-publish_period_sec', '1.0'],
+        # 25mm cozunurluk: proje gereksinimi mm hassasiyet, makul bellek
+        arguments=['-resolution', '0.025', '-publish_period_sec', '0.5'],
     )
 
     # ── 7. Rosbridge ──────────────────────────────────────────────────
@@ -165,6 +166,15 @@ def generate_launch_description():
         condition=LaunchConfigurationEquals('mode', 'offline'),
     )
 
+    # Map kroki generator: STATE_COMPLETE'te boyutlu kroki (PGM/PNG/JSON)
+    # Sadece online mode'da yararli (offline mode SLAM uretmiyor — wander)
+    map_kroki = Node(
+        package='sentrio_cartographer', executable='map_kroki.py',
+        name='sentrio_map_kroki', output='screen',
+        parameters=[{'use_sim_time': True}],
+        condition=LaunchConfigurationEquals('mode', 'online'),
+    )
+
     # CycloneDDS — Jazzy fastcdr ABI bypass
     rmw_env = SetEnvironmentVariable(name='RMW_IMPLEMENTATION', value='rmw_cyclonedds_cpp')
 
@@ -181,4 +191,5 @@ def generate_launch_description():
         rosbridge,
         online_nav,
         offline_wander,
+        map_kroki,
     ])

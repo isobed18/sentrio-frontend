@@ -9,6 +9,7 @@ install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch)
 install(PROGRAMS
   scripts/online_navigator.py
   scripts/offline_wander.py
+  scripts/map_kroki.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
