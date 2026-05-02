@@ -36,10 +36,18 @@ class MapKroki(Node):
     def __init__(self):
         super().__init__('sentrio_map_kroki')
 
-        # Parametreler
+        # Parametreler — birincil cikti dizini (her zaman) + opsiyonel ek dizin
         self.declare_parameter('output_dir', os.path.expanduser('~/sentrio_kroki'))
+        self.declare_parameter('secondary_dir', '')
         self.output_dir = self.get_parameter('output_dir').get_parameter_value().string_value
+        self.secondary_dir = self.get_parameter('secondary_dir').get_parameter_value().string_value
         os.makedirs(self.output_dir, exist_ok=True)
+        if self.secondary_dir:
+            try:
+                os.makedirs(self.secondary_dir, exist_ok=True)
+            except OSError as e:
+                self.get_logger().warn(f'secondary_dir olusturulamadi ({self.secondary_dir}): {e}')
+                self.secondary_dir = ''
 
         # State
         self.last_map = None
@@ -180,6 +188,16 @@ class MapKroki(Node):
         }
         with open(json_path, 'w') as f:
             json.dump(meta, f, indent=2, ensure_ascii=False)
+
+        # Ek dizine kopyala (secondary_dir varsa — proje dizinine de yansir)
+        if self.secondary_dir:
+            try:
+                import shutil
+                for src in (pgm_path, yaml_path, png_path, json_path):
+                    shutil.copy2(src, self.secondary_dir)
+                self.get_logger().info(f'[KROKI] Ek dizine kopyalandi: {self.secondary_dir}')
+            except Exception as e:
+                self.get_logger().warn(f'Ek dizine kopyalanamadi: {e}')
 
         self.get_logger().info(
             f"[KROKI] Olusturuldu: {prefix} | "

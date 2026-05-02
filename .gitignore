@@ -45,3 +45,5 @@ log/
 
 # Sim ciktilari (kullanicinin ev dizininde uretilir)
 **/sentrio_kroki/
+# Kroki repo dizini kopyalari — paylasmiyoruz
+sentiro/kroki/

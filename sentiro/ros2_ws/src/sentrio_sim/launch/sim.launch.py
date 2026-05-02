@@ -174,10 +174,15 @@ def generate_launch_description():
 
     # Map kroki generator: STATE_COMPLETE'te boyutlu kroki (PGM/PNG/JSON)
     # Sadece online mode'da yararli (offline mode SLAM uretmiyor — wander)
+    # map_kroki: Birincil cikti ~/sentrio_kroki, ikincil olarak repo dizini
+    # /mnt/c/.../sentiro/kroki/ (gitignore'da, paylasilmaz ama kullanici gorur)
     map_kroki = Node(
         package='sentrio_cartographer', executable='map_kroki.py',
         name='sentrio_map_kroki', output='screen',
-        parameters=[{'use_sim_time': True}],
+        parameters=[{
+            'use_sim_time': True,
+            'secondary_dir': '/mnt/c/Users/ishak/sentro-frontend/sentiro/kroki',
+        }],
         condition=LaunchConfigurationEquals('mode', 'online'),
     )
 

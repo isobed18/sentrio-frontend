@@ -88,9 +88,13 @@ def generate_launch_description():
     )
 
     # ── 5. Map kroki generator ────────────────────────────────────────
+    # Birincil cikti ~/sentrio_kroki, ikincil repo dizinine kopya (gitignore'da)
     map_kroki = Node(
         package='sentrio_cartographer', executable='map_kroki.py',
         name='sentrio_map_kroki', output='screen',
+        parameters=[{
+            'secondary_dir': '/mnt/c/Users/ishak/sentro-frontend/sentiro/kroki',
+        }],
     )
 
     # ── 6. Rosbridge web UI ───────────────────────────────────────────

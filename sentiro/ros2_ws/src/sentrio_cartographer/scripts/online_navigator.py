@@ -30,7 +30,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from nav_msgs.msg import OccupancyGrid, Path, Odometry
 from sensor_msgs.msg import LaserScan, Imu
 from geometry_msgs.msg import Twist, PoseStamped
-from std_msgs.msg import Bool, String, ColorRGBA
+from std_msgs.msg import Bool, String, ColorRGBA, Empty
 from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformListener, LookupException, ConnectivityException, ExtrapolationException
 import numpy as np
@@ -116,6 +116,7 @@ class OnlineNavigator(Node):
         self.create_subscription(Odometry,      '/odom',         self.odom_cb,  10)
         self.create_subscription(String,        '/mode',         self.mode_cb,  10)
         self.create_subscription(PoseStamped,   '/goal_pose',    self.goal_cb,  10)
+        self.create_subscription(Empty,         '/cancel_goal',  self.cancel_goal_cb, 10)
 
         # TF buffer (Cartographer'in map->base_footprint TF'ini izlemek icin)
         # Robot dunya pozunu /odom yerine map frame'den okuyacak
@@ -171,11 +172,32 @@ class OnlineNavigator(Node):
         gx = msg.pose.position.x
         gy = msg.pose.position.y
         self.user_goal = (gx, gy)
-        self.get_logger().info(f'[GOAL] Yeni hedef: ({gx:.2f}, {gy:.2f})')
+        self.get_logger().info(f'[GOAL] Yeni hedef: ({gx:.2f}, {gy:.2f}) (eski state/path resetlendi)')
+        # YENI HEDEF GELDIGINDE TUM ESKI DURUMU SIFIRLA
         self.stop_scanning()
-        self.state = self.STATE_GOAL_DRIVE
         self.current_path = []
         self.path_idx = 0
+        self.no_frontier_count = 0
+        self._last_collision_t = None
+        self._complete_started_at = None
+        self.target_v = 0.0
+        self.target_w = 0.0
+        self.publish_path([])  # eski yol UI'dan silinsin
+        self.state = self.STATE_GOAL_DRIVE
+
+    def cancel_goal_cb(self, msg):
+        """Kullanici iptal etti — hedefi sil, scan moduna don."""
+        self.get_logger().info('[CANCEL] Hedef iptal edildi.')
+        self.user_goal = None
+        self.current_path = []
+        self.path_idx = 0
+        self.no_frontier_count = 0
+        self._last_collision_t = None
+        self.target_v = 0.0
+        self.target_w = 0.0
+        self.publish_path([])
+        self.state = self.STATE_SCANNING
+        self.start_scanning()
 
     # ─── FSM ──────────────────────────────────────────────────────────────
     def _update_pose_from_tf(self):

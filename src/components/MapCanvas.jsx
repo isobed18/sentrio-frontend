@@ -262,6 +262,19 @@ export default function MapCanvas({ ros, connectionState, addLog }) {
     addLog('Manuel kroki tetiği gönderildi', 'info')
   }, [ros, addLog])
 
+  // Hedef iptal — navigator scan moduna doner
+  const cancelGoal = useCallback(() => {
+    if (!ros) return
+    const pub = new ROSLIB.Topic({ ros, name: '/cancel_goal', messageType: 'std_msgs/Empty' })
+    pub.publish(new ROSLIB.Message({}))
+    stateRef.current.goal = null
+    stateRef.current.path = []
+    setGoalDisplay(null)
+    setPathLength(0)
+    draw()
+    addLog('Hedef iptal edildi.', 'warn')
+  }, [ros, addLog, draw])
+
   const downloadKroki = useCallback(() => {
     if (!kroki) return
     const blob = new Blob([JSON.stringify(kroki, null, 2)], { type: 'application/json' })
@@ -292,6 +305,7 @@ export default function MapCanvas({ ros, connectionState, addLog }) {
             📐 {kroki.width_mm}×{kroki.height_mm} mm — indir
           </span>
         )}
+        <button onClick={cancelGoal} className="map-kroki-btn" style={{background:'rgba(239,68,68,0.18)', color:'#fca5a5', borderColor:'rgba(239,68,68,0.4)'}}>🧹 Hedef İptal</button>
         <button onClick={saveKroki} className="map-kroki-btn">💾 Kroki Kaydet</button>
       </div>
       <div className="map-hint mono">🎯 Haritaya tıkla → robot oraya gitsin (A* ile)</div>

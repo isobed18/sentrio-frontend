@@ -530,22 +530,17 @@ function setMode(mode) {
     addLog('Mod: ' + mode, 'info');
 }
 
+// Hedef iptal — navigator'a /cancel_goal yayinla, state SCAN'a dondur
+const cancelGoalPub = new ROSLIB.Topic({ ros, name: '/cancel_goal', messageType: 'std_msgs/Empty' });
 function clearGoal() {
+    cancelGoalPub.publish(new ROSLIB.Message({}));
     goalPoint = null;
     plannedPath = [];
     document.getElementById('goalX').textContent = '-';
     document.getElementById('goalY').textContent = '-';
-    document.getElementById('pathLenM').textContent = '0.00 m';
-    // NaN gönderirsek navigator hedefi bırakıp scan moduna döner
-    const nanMsg = new ROSLIB.Message({
-        header: { frame_id: 'map', stamp:{sec:0,nanosec:0} },
-        pose:   { position: { x: NaN, y: NaN, z: 0.0 }, orientation: {x:0,y:0,z:0,w:1} }
-    });
-    // NaN üzerine A* başarısız olur, navigator user_goal=None yapar.
-    // Daha temiz yöntem: ileride /clear_goal topic'i ekleriz. Şimdilik dur komutu.
-    cmdVelPub.publish(new ROSLIB.Message({ linear:{x:0,y:0,z:0}, angular:{x:0,y:0,z:0} }));
+    document.getElementById('pathLenM').textContent = '0 mm';
     drawMap();
-    addLog('Hedef iptal edildi.', 'warn');
+    addLog('Hedef iptal edildi (navigator scan moduna dondu).', 'warn');
 }
 
 function emergencyStop() {
