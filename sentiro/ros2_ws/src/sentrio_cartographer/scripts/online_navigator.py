@@ -58,23 +58,34 @@ class OnlineNavigator(Node):
 
     # Hareket parametreleri
     SCAN_DURATION       = 8.0
-    COLLISION_DISTANCE  = 0.28      # 28cm — engel goruldugu anda dur (cok agresif degil)
+    COLLISION_DISTANCE  = 0.30      # 30cm — robot path takip ederken bu sinire ASLA dusmeyecek
     COLLISION_MIN_VALID = 0.20
     DRIVE_SPEED         = 0.13
     TURN_SPEED          = 0.5
     GOAL_TOLERANCE      = 0.20
     FINAL_GOAL_TOLERANCE = 0.30
     NO_FRONTIER_STREAK  = 10
-    ROBOT_RADIUS_CELLS  = 4         # 25mm × 4 = 100mm sismis engel (chassis 90mm yarcap + 10mm safety)
-    OCCUPANCY_BLOCKED_THR = 60      # >=60 dolu say (eski 30 cok dushuktu, free alanlari engel sanyordu)
+    # KRITIK: A* path planlamasinda inflate (cell sayisi).
+    # COLLISION_DISTANCE 0.30m = 12 cell (25mm/cell). A* engele 12 cell uzak
+    # yol cizer, robot path takip ederken collision tetiklemez. Boylelikle
+    # ileri-geri sonsuz dongu olusmaz.
+    ROBOT_RADIUS_CELLS  = 12
+    # Frontier secimi icin ayri kucuk inflate — frontier'lar engellere
+    # yakin olabilir (kesfedilecek alan tam orada), bu yuzden frontier
+    # filtrelemede kucuk marj kullanilir. A* yine GENIS marj ile yol
+    # planlar, robot frontier'a guvenle ulaşır.
+    FRONTIER_INFLATE_CELLS = 3
+    OCCUPANCY_BLOCKED_THR = 60
     MAX_ACCEL_V         = 0.3
     MAX_ACCEL_W         = 1.0
     REPLAN_COOLDOWN_S   = 1.0
     # Collision recovery: engele yapisinca geri git + don
-    RECOVERY_BACKUP_S   = 1.2     # geri gitme suresi
-    RECOVERY_TURN_S     = 0.8     # sonra yana donme
-    RECOVERY_BACKUP_V   = -0.10   # geri hiz
-    RECOVERY_TURN_W     = 0.6     # donme hizi (yon recovery_dir ile belirlenir)
+    RECOVERY_BACKUP_S   = 1.0
+    RECOVERY_TURN_S     = 0.8
+    RECOVERY_BACKUP_V   = -0.10
+    RECOVERY_TURN_W     = 0.6
+    # Ust uste recovery sayisi — bu sayida tekrar olursa hedef ulasilamaz say
+    RECOVERY_MAX_RETRIES = 2
 
     def __init__(self):
         super().__init__('sentrio_online_navigator')
@@ -423,9 +434,13 @@ class OnlineNavigator(Node):
         """Engel yapisinca cagrilir — robot geri gitsin sonra donsun, sonra
         return_state'e dussun. Path silinir, replan tetiklenir."""
         self._collision_count += 1
-        # Cok kez ust uste recovery gerektiyse SCANNING'e dus (kapana kisilmis)
-        if self._collision_count >= 3:
-            self.get_logger().warn('[RECOVERY] 3x ust uste collision -> SCANNING (kapan).')
+        # Ust uste cok recovery gerektiyse hedef ULASILMAZ — iptal et,
+        # kullanici farkli hedef secebilir (kullanici UI'da "Hedef ulasilamaz"
+        # log goruyor ve farkli yer secebiliyor).
+        if self._collision_count > self.RECOVERY_MAX_RETRIES:
+            self.get_logger().warn(
+                f'[RECOVERY] {self._collision_count} kez ust uste collision -> '
+                f'HEDEF ULASILAMAZ, iptal.')
             self._collision_count = 0
             self.user_goal = None    # bu hedef ulasilamaz, iptal et
             self.publish_path([])
@@ -456,13 +471,19 @@ class OnlineNavigator(Node):
         self._recovery_phase = "backup"
         self._recovery_started = time.time()
         self._recovery_turn_dir = turn_dir
-        self._recovery_return_state = return_state
+        # Recovery sonrasi HER ZAMAN SCAN'a don — yeni harita olusur, A* yeni
+        # yol bulur. Eger user_goal varsa fsm_selecting_frontier zaten
+        # GOAL_DRIVE'a geri donduurur. Bu sayede ileri-geri sonsuz dongu
+        # kirilir cunku scan sirasinda Cartographer yeni engel kenarlarini isler.
+        self._recovery_return_state = self.STATE_SCANNING
         self.current_path = []
         self.path_idx = 0
         self.publish_path([])
         self.get_logger().warn(
-            f'[RECOVERY] Engel yapisik -> backup {self.RECOVERY_BACKUP_S}s + '
-            f'turn {("sol" if turn_dir>0 else "sag")} {self.RECOVERY_TURN_S}s'
+            f'[RECOVERY {self._collision_count}/{self.RECOVERY_MAX_RETRIES}] '
+            f'Engel yapisik -> backup {self.RECOVERY_BACKUP_S}s + '
+            f'turn {("sol" if turn_dir>0 else "sag")} {self.RECOVERY_TURN_S}s '
+            f'-> SCAN'
         )
         self.state = self.STATE_RECOVERY
 
@@ -541,12 +562,12 @@ class OnlineNavigator(Node):
         res = self.grid_info.resolution
         ox = self.grid_info.origin.position.x
         oy = self.grid_info.origin.position.y
-        # Frontier filtrelemede SADECE ENGELE (engel-inflate) bak, unknown'i
-        # tutma (frontier zaten "free + komsu unknown" tanimi ile bulunur).
-        # build_inflated_grid unknown'i da blocked yapinca frontier'i
-        # filtelemeye dahil etmeyelim — frontier hep "free hucre"dir.
+        # Frontier filtrelemede KUCUK inflate (FRONTIER_INFLATE_CELLS).
+        # Cunku frontier'lar engele yakin olabilir (kesf edilecek bolge orasi);
+        # buyuk inflate frontier'lari yok eder. Robot frontier'a A* ile gider,
+        # A* GENIS inflate kullanir → guvenli surus.
         obs_mask = grid >= self.OCCUPANCY_BLOCKED_THR
-        r = self.ROBOT_RADIUS_CELLS
+        r = self.FRONTIER_INFLATE_CELLS
         obs_inflated = obs_mask.copy()
         for dy in range(-r, r+1):
             for dx in range(-r, r+1):
