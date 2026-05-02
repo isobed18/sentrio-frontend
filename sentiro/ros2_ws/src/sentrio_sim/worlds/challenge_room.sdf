@@ -88,19 +88,19 @@ Layout (4x4 m dis duvar + 2 ic duvar):
           <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
     </model>
 
-    <!-- IC DUVAR A: dikey, x=+0.5, y=[+2.0..-0.5] = uzunluk 2.5m -->
-    <!-- robot kuzey-doguya gectiginde dolanir, gizli alan dogu yarisindadir -->
-    <model name="inner_wall_a"><static>true</static><pose>0.5 0.75 0.5 0 0 0</pose>
-      <link name="l"><collision name="c"><geometry><box><size>0.1 2.5 1.0</size></box></geometry></collision>
-        <visual name="v"><geometry><box><size>0.1 2.5 1.0</size></box></geometry>
+    <!-- IC DUVAR A: dikey, x=+0.5, y=[+2.0..0.0] = uzunluk 2.0m
+         (eski 2.5m, guneyde 70cm gecit acildi inner_wall_b ile birlikte) -->
+    <model name="inner_wall_a"><static>true</static><pose>0.5 1.0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 2.0 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 2.0 1.0</size></box></geometry>
           <material><diffuse>0.6 0.6 0.65 1</diffuse></material></visual></link>
     </model>
 
-    <!-- IC DUVAR B: yatay, y=-0.8, x=[-2.0..+0.5] = uzunluk 2.5m, gucenyi 0.7m gecit birakir -->
-    <!-- robot guney-batidan kuzeye gecmek icin dogudan dolanir -->
-    <model name="inner_wall_b"><static>true</static><pose>-0.75 -0.8 0.5 0 0 0</pose>
-      <link name="l"><collision name="c"><geometry><box><size>2.5 0.1 1.0</size></box></geometry></collision>
-        <visual name="v"><geometry><box><size>2.5 0.1 1.0</size></box></geometry>
+    <!-- IC DUVAR B: yatay, y=-0.8, x=[-2.0..0.0] = uzunluk 2.0m
+         (eski 2.5m, dogu ucu kisaltildi, A ile arasi 100cm acik) -->
+    <model name="inner_wall_b"><static>true</static><pose>-1.0 -0.8 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>2.0 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>2.0 0.1 1.0</size></box></geometry>
           <material><diffuse>0.6 0.6 0.65 1</diffuse></material></visual></link>
     </model>
 

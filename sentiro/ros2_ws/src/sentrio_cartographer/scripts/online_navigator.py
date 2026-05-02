@@ -53,6 +53,7 @@ class OnlineNavigator(Node):
     STATE_SELECTING_FRONTIER = "SELECTING_FRONTIER"
     STATE_MOVING             = "MOVING"
     STATE_GOAL_DRIVE         = "GOAL_DRIVE"
+    STATE_RECOVERY           = "RECOVERY"
     STATE_COMPLETE           = "MAPPING_COMPLETE"
 
     # Hareket parametreleri
@@ -69,6 +70,11 @@ class OnlineNavigator(Node):
     MAX_ACCEL_V         = 0.3
     MAX_ACCEL_W         = 1.0
     REPLAN_COOLDOWN_S   = 1.0
+    # Collision recovery: engele yapisinca geri git + don
+    RECOVERY_BACKUP_S   = 1.2     # geri gitme suresi
+    RECOVERY_TURN_S     = 0.8     # sonra yana donme
+    RECOVERY_BACKUP_V   = -0.10   # geri hiz
+    RECOVERY_TURN_W     = 0.6     # donme hizi (yon recovery_dir ile belirlenir)
 
     def __init__(self):
         super().__init__('sentrio_online_navigator')
@@ -95,6 +101,12 @@ class OnlineNavigator(Node):
         self.target_w = 0.0
         self.current_v = 0.0
         self.current_w = 0.0
+        # Recovery durum
+        self._recovery_phase = None    # "backup" | "turn"
+        self._recovery_started = 0.0
+        self._recovery_turn_dir = 1    # +1 sol, -1 sag
+        self._recovery_return_state = self.STATE_SCANNING
+        self._collision_count = 0      # ardisik recovery sayisi (sonsuz dongude takilirsa SCAN'e don)
 
         reliable_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -180,6 +192,8 @@ class OnlineNavigator(Node):
         self.no_frontier_count = 0
         self._last_collision_t = None
         self._complete_started_at = None
+        self._collision_count = 0
+        self._recovery_phase = None
         self.target_v = 0.0
         self.target_w = 0.0
         self.publish_path([])  # eski yol UI'dan silinsin
@@ -193,6 +207,8 @@ class OnlineNavigator(Node):
         self.path_idx = 0
         self.no_frontier_count = 0
         self._last_collision_t = None
+        self._collision_count = 0
+        self._recovery_phase = None
         self.target_v = 0.0
         self.target_w = 0.0
         self.publish_path([])
@@ -248,6 +264,8 @@ class OnlineNavigator(Node):
             self._fsm_moving_to_frontier()
         elif self.state == self.STATE_GOAL_DRIVE:
             self._fsm_goal_drive()
+        elif self.state == self.STATE_RECOVERY:
+            self._fsm_recovery()
         elif self.state == self.STATE_COMPLETE:
             self.target_v = 0.0
             self.target_w = 0.0
@@ -341,11 +359,7 @@ class OnlineNavigator(Node):
 
     def _fsm_moving_to_frontier(self):
         if self.check_collision():
-            self.target_v = 0.0
-            self.target_w = 0.0
-            self.get_logger().warn('[FSM] Engel — yeniden tara.')
-            self.state = self.STATE_SCANNING
-            self.start_scanning()
+            self._trigger_recovery(return_state=self.STATE_SCANNING)
             return
 
         if not self.follow_path(self.FINAL_GOAL_TOLERANCE):
@@ -360,19 +374,10 @@ class OnlineNavigator(Node):
             self.start_scanning()
             return
 
-        # Collision recovery — replan cooldown (her tick yeniden plan etmek
-        # CPU yakar ve titreme yaratir)
+        # Collision olduysa RECOVERY state'ine gec — robot geri gitsin + donsun.
+        # GOAL_DRIVE'da kalip target_v=0 yapmak fiziksel hareketsizlige yol acar.
         if self.check_collision():
-            self.target_v = 0.0
-            self.target_w = 0.0
-            now = time.time()
-            if not hasattr(self, '_last_collision_t') or self._last_collision_t is None \
-                    or now - self._last_collision_t > self.REPLAN_COOLDOWN_S:
-                self._last_collision_t = now
-                self.get_logger().warn('[GOAL] Engel — path yeniden planlanacak.')
-                self.current_path = []
-                self.path_idx = 0
-                # Tarayicinin yeni veriyle haritayi guncellemesine zaman ver
+            self._trigger_recovery(return_state=self.STATE_GOAL_DRIVE)
             return
 
         if not self.current_path or self.path_idx >= len(self.current_path):
@@ -412,6 +417,75 @@ class OnlineNavigator(Node):
             self.publish_path([])
             self.state = self.STATE_SCANNING
             self.start_scanning()
+
+    # ─── Recovery (engel yapisinca geri git + don) ────────────────────────
+    def _trigger_recovery(self, return_state):
+        """Engel yapisinca cagrilir — robot geri gitsin sonra donsun, sonra
+        return_state'e dussun. Path silinir, replan tetiklenir."""
+        self._collision_count += 1
+        # Cok kez ust uste recovery gerektiyse SCANNING'e dus (kapana kisilmis)
+        if self._collision_count >= 3:
+            self.get_logger().warn('[RECOVERY] 3x ust uste collision -> SCANNING (kapan).')
+            self._collision_count = 0
+            self.user_goal = None    # bu hedef ulasilamaz, iptal et
+            self.publish_path([])
+            self.current_path = []
+            self.path_idx = 0
+            self.target_v = 0.0
+            self.target_w = 0.0
+            self.state = self.STATE_SCANNING
+            self.start_scanning()
+            return
+
+        # Engelin saginda mi solunda mi? Lidar'in sol yarisi mi sag yarisi mi
+        # daha yakin engel? Tersine don.
+        turn_dir = +1  # default sol
+        if self.last_scan is not None and len(self.last_scan.ranges) > 0:
+            n = len(self.last_scan.ranges)
+            qtr = n // 4
+            # Sol = bin [0..qtr], Sag = bin [n-qtr..n]
+            valids_left  = [r for r in self.last_scan.ranges[0:qtr]
+                            if self.COLLISION_MIN_VALID < r < 5.0]
+            valids_right = [r for r in self.last_scan.ranges[n-qtr:n]
+                            if self.COLLISION_MIN_VALID < r < 5.0]
+            min_left  = min(valids_left)  if valids_left  else 5.0
+            min_right = min(valids_right) if valids_right else 5.0
+            # Daha yakin engel hangi tarafsa, ZIT yone don
+            turn_dir = +1 if min_right < min_left else -1
+
+        self._recovery_phase = "backup"
+        self._recovery_started = time.time()
+        self._recovery_turn_dir = turn_dir
+        self._recovery_return_state = return_state
+        self.current_path = []
+        self.path_idx = 0
+        self.publish_path([])
+        self.get_logger().warn(
+            f'[RECOVERY] Engel yapisik -> backup {self.RECOVERY_BACKUP_S}s + '
+            f'turn {("sol" if turn_dir>0 else "sag")} {self.RECOVERY_TURN_S}s'
+        )
+        self.state = self.STATE_RECOVERY
+
+    def _fsm_recovery(self):
+        elapsed = time.time() - self._recovery_started
+        if self._recovery_phase == "backup":
+            self.target_v = self.RECOVERY_BACKUP_V
+            self.target_w = 0.0
+            if elapsed > self.RECOVERY_BACKUP_S:
+                self._recovery_phase = "turn"
+                self._recovery_started = time.time()
+        elif self._recovery_phase == "turn":
+            self.target_v = 0.0
+            self.target_w = self._recovery_turn_dir * self.RECOVERY_TURN_W
+            if elapsed > self.RECOVERY_TURN_S:
+                self.target_v = 0.0
+                self.target_w = 0.0
+                self._recovery_phase = None
+                # Ardisik recovery sayaci hareket ettikten sonra azalt
+                self._collision_count = max(0, self._collision_count - 1)
+                self.state = self._recovery_return_state
+                if self.state == self.STATE_SCANNING:
+                    self.start_scanning()
 
     # ─── Path takibi ──────────────────────────────────────────────────────
     def follow_path(self, final_tolerance):

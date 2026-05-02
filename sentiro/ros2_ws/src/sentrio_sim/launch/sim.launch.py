@@ -59,7 +59,7 @@ def generate_launch_description():
         DeclareLaunchArgument('mode', default_value='online',
                               description='online | offline | manual'),
         DeclareLaunchArgument('world', default_value='challenge_room',
-                              description='empty_room | challenge_room (frontier kesif testi)'),
+                              description='empty_room | challenge_room | two_room | l_corridor'),
         DeclareLaunchArgument('realistic_scan', default_value='false',
                               description='true: gz lidar ESP32 stop-and-go gibi 12s/tur publish eder'),
         # Spawn 0,0 (gz odom relative origin) — challenge_room ic duvarlar zaten kesif zorlar

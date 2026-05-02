@@ -1,0 +1,101 @@
+<?xml version="1.0"?>
+<!--
+SENTRIO L-Corridor World — L sekli koridor.
+Robot bir koridor ucundan baslar, kose donerek diger uca ulasmak zorunda.
+Lidar 360 olsa bile L donus noktasi gizli kalir, gercek frontier kesif.
+-->
+<sdf version="1.10">
+  <world name="sentrio_l_corridor">
+    <physics name="1ms" type="ode">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+    <plugin filename="gz-sim-physics-system"           name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system"     name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-contact-system"           name="gz::sim::systems::Contact"/>
+    <gravity>0 0 -9.8</gravity>
+    <light type="directional" name="sun"><pose>0 0 10 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse><direction>-0.3 -0.5 -1</direction></light>
+
+    <model name="ground_plane"><static>true</static>
+      <link name="l">
+        <collision name="c"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry></collision>
+        <visual name="v"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+          <material><diffuse>0.55 0.55 0.55 1</diffuse></material></visual></link>
+    </model>
+
+    <!--
+      L sekli koridor (bird-eye):
+      ┌─────┐         y=2.0
+      │     │
+      │     │
+      │     │
+      │     └─────┐   y=0.6  (yatay parca)
+      │           │
+      │     ┌─────┘   y=-0.6
+      │     │
+      │     │
+      │     │
+      └─────┘         y=-2.0
+      x=-2  x=0    x=3
+
+      Sol koridor x=[-2..0], y=[-2..2], genislik 2m
+      Saga uzanti x=[0..3], y=[-0.6..0.6], genislik 1.2m
+    -->
+
+    <!-- Sol koridor dis duvarlar -->
+    <model name="l_west"><static>true</static><pose>-2.0 0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 4.0 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 4.0 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="l_north"><static>true</static><pose>-1.0 2.0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>2.2 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>2.2 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="l_south"><static>true</static><pose>-1.0 -2.0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>2.2 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>2.2 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- Saga uzanti dis duvarlar -->
+    <model name="l_east"><static>true</static><pose>3.0 0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 1.4 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 1.4 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="l_n2"><static>true</static><pose>1.5 0.6 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>3.0 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>3.0 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="l_s2"><static>true</static><pose>1.5 -0.6 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>3.0 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>3.0 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- Sol koridorun KOSE icerideki ucu (saga uzanti agzi acik) -->
+    <!-- Sol koridor x=0 hatti: y=[+2.0..+0.6] ve y=[-0.6..-2.0] kapali, ortasi acik -->
+    <model name="l_inner_n"><static>true</static><pose>0 1.3 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 1.4 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 1.4 1.0</size></box></geometry>
+          <material><diffuse>0.6 0.6 0.65 1</diffuse></material></visual></link>
+    </model>
+    <model name="l_inner_s"><static>true</static><pose>0 -1.3 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 1.4 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 1.4 1.0</size></box></geometry>
+          <material><diffuse>0.6 0.6 0.65 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- Tek bir engel uzakta -->
+    <model name="obs_far"><static>true</static><pose>2.5 0.0 0.20 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><cylinder><radius>0.15</radius><length>0.4</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.15</radius><length>0.4</length></cylinder></geometry>
+          <material><diffuse>0.4 0.7 0.1 1</diffuse></material></visual></link>
+    </model>
+  </world>
+</sdf>
