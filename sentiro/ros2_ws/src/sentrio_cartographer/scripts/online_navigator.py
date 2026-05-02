@@ -57,18 +57,18 @@ class OnlineNavigator(Node):
 
     # Hareket parametreleri
     SCAN_DURATION       = 8.0
-    COLLISION_DISTANCE  = 0.40      # 40cm — lidar 2.5m menzilinde keske erken ezgel-anla, robot DURDUR
-    COLLISION_MIN_VALID = 0.20      # bu altindaki okumalar lidar self-occlusion sayilir
-    DRIVE_SPEED         = 0.10      # daha yavas (engel goren navigator daha hizli karar versin)
+    COLLISION_DISTANCE  = 0.28      # 28cm — engel goruldugu anda dur (cok agresif degil)
+    COLLISION_MIN_VALID = 0.20
+    DRIVE_SPEED         = 0.13
     TURN_SPEED          = 0.5
     GOAL_TOLERANCE      = 0.20
     FINAL_GOAL_TOLERANCE = 0.30
     NO_FRONTIER_STREAK  = 10
-    ROBOT_RADIUS_CELLS  = 8         # 25mm × 8 = 200 mm sismis engel (chassis 90mm + cevreyi koru)
-    OCCUPANCY_BLOCKED_THR = 30
+    ROBOT_RADIUS_CELLS  = 4         # 25mm × 4 = 100mm sismis engel (chassis 90mm yarcap + 10mm safety)
+    OCCUPANCY_BLOCKED_THR = 60      # >=60 dolu say (eski 30 cok dushuktu, free alanlari engel sanyordu)
     MAX_ACCEL_V         = 0.3
     MAX_ACCEL_W         = 1.0
-    REPLAN_COOLDOWN_S   = 1.0       # collision sonrasi hizla replan, harita guncellenmis olur
+    REPLAN_COOLDOWN_S   = 1.0
 
     def __init__(self):
         super().__init__('sentrio_online_navigator')
@@ -358,8 +358,21 @@ class OnlineNavigator(Node):
                 return
             path = self.plan_astar(self.user_goal)
             if path is None or len(path) < 2:
-                self.get_logger().warn('[GOAL] A* yol bulamadi — biraz tara, tekrar dene.')
-                # Hedefi koru, bir sure tara, sonra tekrar dene
+                # Hedef bilinmeyen alanda olabilir — hedefe en yakin frontier'a
+                # gidip oradan kesfetmeye basla. user_goal korunur, harita
+                # buyudukce sonraki replan'da gercek yol bulunur.
+                frontier = self.find_best_frontier()
+                if frontier is not None:
+                    path = self.plan_astar(frontier)
+                    if path is not None and len(path) >= 2:
+                        self.current_path = path
+                        self.path_idx = 0
+                        self.publish_path(path)
+                        self.get_logger().info(
+                            f'[GOAL] Hedef bilinmiyor -> en yakin frontier '
+                            f'({frontier[0]:.2f},{frontier[1]:.2f}) ile kesfet')
+                        return
+                self.get_logger().warn('[GOAL] A* + frontier yok — biraz tara.')
                 self.publish_path([])
                 self.state = self.STATE_SCANNING
                 self.start_scanning()
@@ -432,15 +445,25 @@ class OnlineNavigator(Node):
         res = self.grid_info.resolution
         ox = self.grid_info.origin.position.x
         oy = self.grid_info.origin.position.y
-        # A*'ta kullanilan ayni inflate'li grid'i frontier filtreleme icin kullan
-        # boylece frontier'i robot'un fiziksel olarak ulasabilecegi yerlerden sec
-        blocked = self.build_inflated_grid()
+        # Frontier filtrelemede SADECE ENGELE (engel-inflate) bak, unknown'i
+        # tutma (frontier zaten "free + komsu unknown" tanimi ile bulunur).
+        # build_inflated_grid unknown'i da blocked yapinca frontier'i
+        # filtelemeye dahil etmeyelim — frontier hep "free hucre"dir.
+        obs_mask = grid >= self.OCCUPANCY_BLOCKED_THR
+        r = self.ROBOT_RADIUS_CELLS
+        obs_inflated = obs_mask.copy()
+        for dy in range(-r, r+1):
+            for dx in range(-r, r+1):
+                if dx*dx + dy*dy > r*r:
+                    continue
+                shifted = np.roll(np.roll(obs_mask, dy, axis=0), dx, axis=1)
+                obs_inflated |= shifted
 
         frontiers = []
         for y in range(1, h - 1):
             for x in range(1, w - 1):
-                # bos hucre (free) olmali ve robot icin gidilebilir olmali
-                if grid[y, x] != 0 or blocked[y, x]:
+                # bos hucre (free) olmali ve engelden inflated mesafede degil
+                if grid[y, x] != 0 or obs_inflated[y, x]:
                     continue
                 neigh = [grid[y-1,x], grid[y+1,x], grid[y,x-1], grid[y,x+1]]
                 if -1 in neigh:
@@ -512,13 +535,19 @@ class OnlineNavigator(Node):
         return (ox + (gx + 0.5) * res, oy + (gy + 0.5) * res)
 
     def build_inflated_grid(self):
-        """Sadece BILINEN dolu engelleri robot yaricapi kadar sis.
-        Unknown (-1) hucreler A* icin BLOCKED DEGIL — bilinmeyene gidip orada
-        tarama yapip frontier kesfi yapsin. Gercek-zamanli collision check
-        (check_collision) lidar ile fiziksel guvenlik saglar."""
+        """Bilinen engelleri robot yaricapi kadar sisir + bilinmeyen (-1)
+        hucreleri BLOCKED say. Robot bilmedigi alana gormeden GIRMESIN
+        (engele dalmamasi icin).
+
+        Kullanici tikladigi hedef bilinmeyendeyse: A* yol bulamaz ->
+        navigator scan moduna doner, frontier exploration baslar, harita
+        buyur, sonraki replan'da hedef bilinen olur, gercek yol bulunur.
+        Boylece "explore-as-you-go" davranisi otomatik."""
         grid = self.occupancy_grid
         obs_mask = grid >= self.OCCUPANCY_BLOCKED_THR
+        unknown_mask = grid == -1
         r = self.ROBOT_RADIUS_CELLS
+        # Engelleri inflate et
         inflated = obs_mask.copy()
         for dy in range(-r, r+1):
             for dx in range(-r, r+1):
@@ -526,6 +555,8 @@ class OnlineNavigator(Node):
                     continue
                 shifted = np.roll(np.roll(obs_mask, dy, axis=0), dx, axis=1)
                 inflated |= shifted
+        # Bilinmeyen hucreleri de blocked say (robot bilinene gitsin)
+        inflated |= unknown_mask
         return inflated
 
     def plan_astar(self, goal_world):

@@ -41,13 +41,11 @@ MAP_BUILDER.num_background_threads = 4   -- PC'nin gucunu kullan (4 thread)
 -- ─── TRAJECTORY BUILDER (her tarama nasil islenir) ──────────────────────
 TRAJECTORY_BUILDER_2D.num_accumulated_range_data = 1
 
--- LiDAR ayarlari — TFMini Plus 8m'ye kadar gorur ama gercek odalarda
--- duvar yansimasi/parazit nedeniyle 2.5-3m'den sonra guvenilir degil.
--- Bu sinir ayni zamanda frontier kesif zorunlulugu yaratir
--- (robot tek noktada tum odayi gormesin, hareket etsin).
+-- LiDAR ayarlari — TFMini Plus 8m menzilli ama gercek odalarda 3m
+-- sonrasi yansima/parazit. 3.0m sinir hem gerceklik hem kesif zorunlulugu.
 TRAJECTORY_BUILDER_2D.min_range = 0.15
-TRAJECTORY_BUILDER_2D.max_range = 2.5
-TRAJECTORY_BUILDER_2D.missing_data_ray_length = 2.0
+TRAJECTORY_BUILDER_2D.max_range = 3.0
+TRAJECTORY_BUILDER_2D.missing_data_ray_length = 2.5
 
 -- Adaptive voxel filter: yuksek yogunluklu nokta dagilim, daha tutarli match
 TRAJECTORY_BUILDER_2D.adaptive_voxel_filter.max_length = 0.3
@@ -76,8 +74,15 @@ TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher.rotation_delta_cost_wei
 -- 0.05m -> 0.025m: 4x bellek ama 25mm hassasiyet (proje gereksinimi mm seviyesi)
 TRAJECTORY_BUILDER_2D.submaps.num_range_data = 35
 TRAJECTORY_BUILDER_2D.submaps.grid_options_2d.resolution = 0.025
-TRAJECTORY_BUILDER_2D.submaps.range_data_inserter.probability_grid_range_data_inserter.hit_probability = 0.55
-TRAJECTORY_BUILDER_2D.submaps.range_data_inserter.probability_grid_range_data_inserter.miss_probability = 0.49
+-- KRITIK: hit/miss probability'ler "engel ile duvar arasi gri" sorununu cozer
+-- Eski: hit=0.55, miss=0.49 (default) -> miss ne dushuruyor ne yukselltiyordu,
+-- isin yolundaki hucreler "unknown" kaldi, A* unknown traversable yapinca
+-- robot engele girdi.
+-- Yeni: miss=0.40 (agresif free-marking) -> isin yolu net free, sadece
+-- gercek engel hucresi blocked. Engel kenarlari ve duvar yuzu net.
+TRAJECTORY_BUILDER_2D.submaps.range_data_inserter.probability_grid_range_data_inserter.hit_probability = 0.65
+TRAJECTORY_BUILDER_2D.submaps.range_data_inserter.probability_grid_range_data_inserter.miss_probability = 0.40
+TRAJECTORY_BUILDER_2D.submaps.range_data_inserter.probability_grid_range_data_inserter.insert_free_space = true
 
 -- Motion filter — kucuk degisiklikleri sussum (gurultu engellesin)
 TRAJECTORY_BUILDER_2D.motion_filter.max_time_seconds = 0.2
