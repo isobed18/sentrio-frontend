@@ -1,0 +1,41 @@
+{
+  "prefix": "kroki_20260501_120239",
+  "timestamp": "2026-05-01 12:02:40",
+  "resolution_m": 0.02500000037252903,
+  "resolution_mm": 25.00000037252903,
+  "grid_size": {
+    "width": 184,
+    "height": 188
+  },
+  "origin_m": {
+    "x": -2.297974967956543,
+    "y": -2.3377836227416995
+  },
+  "room_dimensions": {
+    "width_m": 4.150000061839819,
+    "height_m": 4.175000062212348,
+    "width_mm": 4150,
+    "height_mm": 4175,
+    "area_m2": 17.326250516362492
+  },
+  "corners_world_m": {
+    "min": {
+      "x": -2.0729749646037816,
+      "y": -2.087783619016409
+    },
+    "max": {
+      "x": 2.0770250972360373,
+      "y": 2.087216443195939
+    }
+  },
+  "files": {
+    "pgm": "/home/isobed18/sentrio_kroki/kroki_20260501_120239.pgm",
+    "yaml": "/home/isobed18/sentrio_kroki/kroki_20260501_120239.yaml",
+    "png": "/home/isobed18/sentrio_kroki/kroki_20260501_120239.png"
+  },
+  "cell_counts": {
+    "free": 19602,
+    "occupied": 3450,
+    "unknown": 9957
+  }
+}

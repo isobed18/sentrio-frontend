@@ -1,0 +1,51 @@
+# ros_gz_bridge config: simülasyondaki gz topic'lerini ROS 2 topic'lerine eşler.
+# Hedef: ESP32 firmware'in yaydığı/dinlediği topic'lerle birebir aynı arabirim.
+
+# /cmd_vel: ROS 2 → gz (DiffDrive plugin dinler)
+- ros_topic_name: "cmd_vel"
+  gz_topic_name: "cmd_vel"
+  ros_type_name: "geometry_msgs/msg/Twist"
+  gz_type_name: "gz.msgs.Twist"
+  direction: ROS_TO_GZ
+
+# /scan: gz → ROS 2 (sensor_msgs/LaserScan)
+- ros_topic_name: "scan"
+  gz_topic_name: "scan"
+  ros_type_name: "sensor_msgs/msg/LaserScan"
+  gz_type_name: "gz.msgs.LaserScan"
+  direction: GZ_TO_ROS
+
+# /imu/data_raw: gz → ROS 2 (sensor_msgs/Imu)
+- ros_topic_name: "imu/data_raw"
+  gz_topic_name: "imu/data_raw"
+  ros_type_name: "sensor_msgs/msg/Imu"
+  gz_type_name: "gz.msgs.IMU"
+  direction: GZ_TO_ROS
+
+# /odom: gz → ROS 2 (DiffDrive plugin yayar — debug/doğrulama için)
+- ros_topic_name: "odom"
+  gz_topic_name: "odom"
+  ros_type_name: "nav_msgs/msg/Odometry"
+  gz_type_name: "gz.msgs.Odometry"
+  direction: GZ_TO_ROS
+
+# /clock: gz → ROS 2 (use_sim_time için zorunlu)
+- ros_topic_name: "clock"
+  gz_topic_name: "clock"
+  ros_type_name: "rosgraph_msgs/msg/Clock"
+  gz_type_name: "gz.msgs.Clock"
+  direction: GZ_TO_ROS
+
+# /joint_states: gz → ROS 2 (robot_state_publisher için)
+- ros_topic_name: "joint_states"
+  gz_topic_name: "joint_states"
+  ros_type_name: "sensor_msgs/msg/JointState"
+  gz_type_name: "gz.msgs.Model"
+  direction: GZ_TO_ROS
+
+# /tf: gz → ROS 2 (DiffDrive odom→base TF)
+- ros_topic_name: "/tf"
+  gz_topic_name: "tf"
+  ros_type_name: "tf2_msgs/msg/TFMessage"
+  gz_type_name: "gz.msgs.Pose_V"
+  direction: GZ_TO_ROS

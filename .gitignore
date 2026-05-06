@@ -1,0 +1,49 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docs (referans dosyalar, kaynak kodla ilgisiz)
+docs/
+
+# Backup
+*.bak
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.claude/
+otonom_gecis.md
+proje_tanimi.txt
+sketch_apr19a.ino
+
+# Firmware secrets — WiFi/Agent bilgileri ayri tutulur
+sentiro/firmware/sentrio_firmware/wifi_config.h
+
+# ROS 2 build outputs (her sistemde lokal)
+build/
+install/
+log/
+
+# Sim ciktilari (kullanicinin ev dizininde uretilir)
+**/sentrio_kroki/
+# Kroki repo dizini kopyalari — paylasmiyoruz
+sentiro/kroki/

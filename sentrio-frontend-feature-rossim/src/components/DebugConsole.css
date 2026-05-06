@@ -1,0 +1,112 @@
+/* ============================================
+   DEBUG CONSOLE
+   ============================================ */
+
+.debug-console {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.debug-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: var(--gap-sm);
+  border-bottom: 1px solid var(--border-color);
+  margin-bottom: var(--gap-sm);
+}
+
+.debug-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.debug-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.debug-dot:nth-child(1) { background: var(--accent-danger); opacity: 0.7; }
+.debug-dot:nth-child(2) { background: var(--accent-warning); opacity: 0.7; }
+.debug-dot:nth-child(3) { background: var(--accent-success); opacity: 0.7; }
+
+.debug-title-text {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-left: 6px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.debug-close {
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all var(--transition-fast);
+}
+
+.debug-close:hover {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--accent-danger);
+}
+
+.debug-body {
+  max-height: 140px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.debug-empty {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  padding: var(--gap-md);
+  text-align: center;
+  font-style: italic;
+}
+
+.debug-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.72rem;
+  line-height: 1.6;
+  padding: 2px 4px;
+  border-radius: 3px;
+  transition: background var(--transition-fast);
+}
+
+.debug-line:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.debug-time {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  min-width: 70px;
+}
+
+.debug-icon {
+  color: var(--log-color);
+  flex-shrink: 0;
+  width: 14px;
+  text-align: center;
+  font-size: 0.65rem;
+}
+
+.debug-msg {
+  color: var(--log-color);
+  word-break: break-word;
+}

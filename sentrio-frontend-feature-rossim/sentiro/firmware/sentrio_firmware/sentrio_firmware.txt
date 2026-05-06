@@ -1,0 +1,655 @@
+/*
+ * SENTRİO - Otonom Haritalama Robotu ESP32 Firmware
+ * Donanım: ESP32-WROOM-32D + TFMini Plus + MPU6050 + 28BYJ-48 + TB6612FNG
+ * İletişim: micro-ROS over WiFi/UDP
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <micro_ros_arduino.h>
+#include <rcl/rcl.h>
+#include <rcl/error_handling.h>
+#include <rclc/rclc.h>
+#include <rclc/executor.h>
+#include <sensor_msgs/msg/laser_scan.h>
+#include <sensor_msgs/msg/imu.h>
+#include <geometry_msgs/msg/twist.h>
+#include <std_msgs/msg/bool.h>
+#include <HardwareSerial.h>
+#include <Wire.h>
+#include <MPU6050_light.h>
+#include <rmw_microros/rmw_microros.h>
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PIN TANIMLARI
+// ═══════════════════════════════════════════════════════════════════════════════
+#define TFMINI_RX     16
+#define TFMINI_TX     17
+#define STEP_IN1      13
+#define STEP_IN2      12
+#define STEP_IN3      14
+#define STEP_IN4      27
+#define MOT_L_PWM     32
+#define MOT_L_IN1     25
+#define MOT_L_IN2     26
+#define MOT_R_PWM     23
+#define MOT_R_IN1     33
+#define MOT_R_IN2     19
+#define MOT_STBY       5
+#define ONBOARD_LED    2
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SABİTLER
+// ═══════════════════════════════════════════════════════════════════════════════
+#define WIFI_SSID      "VODAFONE_4601"
+#define WIFI_PASS      "55au625.alt"
+#define AGENT_IP       "10.86.223.244"
+#define AGENT_PORT     8888
+
+#define STEPS_PER_REV        2048   // Wave Drive modunda 360 derece = 2048 adımdır!
+#define NUM_SCAN_POINTS       200
+#define PUBLISHED_RESOLUTION  180
+#define INTERPOLATION_THRESHOLD 0.5f
+#define STEP_DELAY_US        4000ULL  // 4ms (Saniyede 250 adım. 1 tur ~8.2 sn sürer)
+#define GRAVITY_CONSTANT     9.806f
+#define IDLE_TIMEOUT_MS      1500
+#define GYRO_DEADZONE        0.03f
+#define WHEEL_BASE           0.16f
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// GLOBAL NESNELER
+// ═══════════════════════════════════════════════════════════════════════════════
+HardwareSerial tfSerial(2);
+MPU6050 mpu(Wire);
+
+rcl_publisher_t scan_pub, imu_pub;
+rcl_subscription_t twist_sub, scan_ctrl_sub;
+sensor_msgs__msg__LaserScan scan_msg;
+sensor_msgs__msg__Imu imu_msg;
+geometry_msgs__msg__Twist twist_msg;
+std_msgs__msg__Bool scan_ctrl_msg;
+rclc_executor_t executor;
+rclc_support_t support;
+rcl_allocator_t allocator;
+rcl_node_t node;
+
+enum RosState { WAITING_AGENT, AGENT_AVAILABLE, AGENT_CONNECTED, AGENT_DISCONNECTED };
+RosState ros_state = WAITING_AGENT;
+unsigned long last_led_time = 0;
+bool led_state = false;
+unsigned long connect_time = 0;
+
+float raw_ranges[NUM_SCAN_POINTS];
+float pub_ranges[PUBLISHED_RESOLUTION];
+volatile bool is_scanning = false;
+volatile bool scanning_active = false;
+int current_step = 0;
+int step_dir = 1;
+int64_t scan_start_nanos = 0;
+
+float target_linear = 0.0f;
+float target_angular = 0.0f;
+unsigned long last_cmd_time = 0;
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// STEP MOTOR - Wave Drive (4-Faz)
+// ═══════════════════════════════════════════════════════════════════════════════
+const int stepPins[4] = {STEP_IN1, STEP_IN2, STEP_IN3, STEP_IN4};
+
+void stop_motor() {
+  for (int i = 0; i < 4; i++) {
+    digitalWrite(stepPins[i], LOW);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// HARDWARE TIMER ISR
+// ═══════════════════════════════════════════════════════════════════════════════
+hw_timer_t*  step_timer = NULL;
+portMUX_TYPE step_mux   = portMUX_INITIALIZER_UNLOCKED;
+volatile int isr_step_count = 0;
+volatile int isr_step_dir   = 1;
+volatile int stepPhase      = 0;
+
+void IRAM_ATTR onStepTimer() {
+  if (!is_scanning) return;
+  
+  stepPhase += isr_step_dir;
+  if (stepPhase > 3) stepPhase = 0;
+  if (stepPhase < 0) stepPhase = 3;
+  
+  for (int i = 0; i < 4; i++) {
+    digitalWrite(stepPins[i], (i == stepPhase) ? HIGH : LOW);
+  }
+  
+  portENTER_CRITICAL_ISR(&step_mux);
+  isr_step_count++;
+  portEXIT_CRITICAL_ISR(&step_mux);
+}
+
+void stepper_timer_start() {
+  if (!step_timer) {
+    step_timer = timerBegin(1000000); 
+    timerAttachInterrupt(step_timer, &onStepTimer);
+    timerAlarm(step_timer, STEP_DELAY_US, true, 0);
+  } else {
+    timerStart(step_timer);
+  }
+}
+
+void stepper_timer_stop() {
+  if (step_timer) timerStop(step_timer);
+  stop_motor();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// TFMini Plus OKUMA (En Güncel Doğrulanmış Test Kodu Mantığı)
+// ═══════════════════════════════════════════════════════════════════════════════
+float read_tfmini() {
+  static float last_valid = 0.0f;
+  
+  // Buffer'da islenecek veri bitene kadar don
+  while (tfSerial.available() > 0) {
+    // Tam bir paket (9 byte) var mi?
+    if (tfSerial.available() >= 9) {
+      if (tfSerial.read() == 0x59) {
+        if (tfSerial.peek() == 0x59) {
+          tfSerial.read(); // Ikinci 0x59
+          
+          uint8_t buf[7];
+          tfSerial.readBytes(buf, 7);
+          
+          uint8_t ck = (0x59 + 0x59);
+          for (int i = 0; i < 6; i++) ck += buf[i];
+          
+          if (ck == buf[6]) {
+            uint16_t dist_cm = buf[0] | (buf[1] << 8);
+            if (dist_cm > 2 && dist_cm <= 1200) {
+              last_valid = dist_cm / 100.0f;
+            }
+          }
+        }
+      }
+    } else {
+      // 9 byte'dan az kaldiysa (paket yarimsa) daha fazla okuma, bekle
+      break;
+    }
+  }
+  return last_valid;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DC MOTOR KONTROLÜ
+// ═══════════════════════════════════════════════════════════════════════════════
+bool is_kicking_l = false;
+bool is_kicking_r = false;
+unsigned long kick_start_l = 0;
+unsigned long kick_start_r = 0;
+float last_left_cmd = 0.0f;
+float last_right_cmd = 0.0f;
+
+void drive_motors_off() {
+  ledcWrite(MOT_L_PWM, 0);
+  ledcWrite(MOT_R_PWM, 0);
+  digitalWrite(MOT_L_IN1, LOW);
+  digitalWrite(MOT_L_IN2, LOW);
+  digitalWrite(MOT_R_IN1, LOW);
+  digitalWrite(MOT_R_IN2, LOW);
+  last_left_cmd = 0.0f;
+  last_right_cmd = 0.0f;
+  is_kicking_l = false;
+  is_kicking_r = false;
+}
+
+void set_motors(float linear, float angular) {
+  float left  = linear - (angular * WHEEL_BASE / 2.0f);
+  float right = linear + (angular * WHEEL_BASE / 2.0f);
+
+  unsigned long now = millis();
+
+  // Sol motor statik sürtünme telafisi (Kicking)
+  if (abs(last_left_cmd) < 0.05f && abs(left) >= 0.05f) {
+    is_kicking_l = true;
+    kick_start_l = now;
+  }
+  if (is_kicking_l && (now - kick_start_l > 25)) {
+    is_kicking_l = false;
+  }
+  
+  // Sağ motor statik sürtünme telafisi (Kicking)
+  if (abs(last_right_cmd) < 0.05f && abs(right) >= 0.05f) {
+    is_kicking_r = true;
+    kick_start_r = now;
+  }
+  if (is_kicking_r && (now - kick_start_r > 25)) {
+    is_kicking_r = false;
+  }
+  
+  last_left_cmd = left;
+  last_right_cmd = right;
+
+  int pwm_l = constrain(abs((int)(left * 255.0f)), 0, 255);
+  if (pwm_l < 80 && pwm_l > 0) pwm_l = 80;
+  if (is_kicking_l) pwm_l = 255;
+  
+  // Sol motor fiziksel montaj gereği ters döndüğü için polaritesi (IN1/IN2) yazılımsal olarak çevrildi
+  if (left > 0.05f) {
+    digitalWrite(MOT_L_IN1, LOW); digitalWrite(MOT_L_IN2, HIGH);
+  } else if (left < -0.05f) {
+    digitalWrite(MOT_L_IN1, HIGH); digitalWrite(MOT_L_IN2, LOW);
+  } else {
+    digitalWrite(MOT_L_IN1, LOW); digitalWrite(MOT_L_IN2, LOW); pwm_l = 0;
+  }
+  ledcWrite(MOT_L_PWM, pwm_l);
+
+  int pwm_r = constrain(abs((int)(right * 255.0f)), 0, 255);
+  if (pwm_r < 80 && pwm_r > 0) pwm_r = 80;
+  if (is_kicking_r) pwm_r = 255;
+  
+  if (right > 0.05f) {
+    digitalWrite(MOT_R_IN1, HIGH); digitalWrite(MOT_R_IN2, LOW);
+  } else if (right < -0.05f) {
+    digitalWrite(MOT_R_IN1, LOW); digitalWrite(MOT_R_IN2, HIGH);
+  } else {
+    digitalWrite(MOT_R_IN1, LOW); digitalWrite(MOT_R_IN2, LOW); pwm_r = 0;
+  }
+  ledcWrite(MOT_R_PWM, pwm_r);
+}
+
+void update_motors() {
+  unsigned long now = millis();
+  if (now - last_cmd_time > 500) {
+    drive_motors_off();
+    return;
+  }
+  set_motors(target_linear, target_angular);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// LaserScan YAYINLAMA
+// ═══════════════════════════════════════════════════════════════════════════════
+void publish_scan() {
+  // 1. Lineer İnterpolasyon ile Okuma Boşluklarını Doldurma
+  for (int i = 0; i < NUM_SCAN_POINTS; i++) {
+    if (raw_ranges[i] < 0.05f) {
+      int prev_idx = -1, next_idx = -1;
+      for (int j = i - 1; j >= 0; j--) { if (raw_ranges[j] >= 0.05f) { prev_idx = j; break; } }
+      for (int j = i + 1; j < NUM_SCAN_POINTS; j++) { if (raw_ranges[j] >= 0.05f) { next_idx = j; break; } }
+      
+      if (prev_idx != -1 && next_idx != -1) {
+        float diff = fabsf(raw_ranges[prev_idx] - raw_ranges[next_idx]);
+        if (diff <= INTERPOLATION_THRESHOLD) {
+          float step = (raw_ranges[next_idx] - raw_ranges[prev_idx]) / (next_idx - prev_idx);
+          raw_ranges[i] = raw_ranges[prev_idx] + step * (i - prev_idx);
+        }
+      }
+    }
+  }
+
+  // 2. MTU Optimizasyonu (Sıkıştırma)
+  for (int i = 0; i < PUBLISHED_RESOLUTION; i++) {
+    int src_idx = i * NUM_SCAN_POINTS / PUBLISHED_RESOLUTION;
+    pub_ranges[i] = raw_ranges[src_idx];
+  }
+
+  int64_t now_ns = rmw_uros_epoch_nanos();
+  scan_msg.header.stamp.sec     = (int32_t)(now_ns / 1000000000LL);
+  scan_msg.header.stamp.nanosec = (uint32_t)(now_ns % 1000000000LL);
+  scan_msg.header.frame_id.data = (char*)"laser_frame";
+  scan_msg.header.frame_id.size = 11;
+  scan_msg.header.frame_id.capacity = 12;
+
+  scan_msg.angle_min       = 0.0;
+  scan_msg.angle_increment = (2 * M_PI) / PUBLISHED_RESOLUTION;
+  scan_msg.angle_max       = scan_msg.angle_increment * (PUBLISHED_RESOLUTION - 1);
+  scan_msg.range_min       = 0.15;
+  scan_msg.range_max       = 8.0;
+
+  // Cartographer'ın zaman kayması hatası vermemesi için scan_time ve time_increment
+  // alanlarını tamamen sıfırlıyoruz. Böylece tüm noktaları "anlık" çekilmiş sayacak.
+  scan_msg.scan_time       = 0.0;
+  scan_msg.time_increment  = 0.0;
+
+  scan_msg.ranges.data     = pub_ranges;
+  scan_msg.ranges.size     = PUBLISHED_RESOLUTION;
+  scan_msg.ranges.capacity = PUBLISHED_RESOLUTION;
+  
+  scan_msg.intensities.data = NULL;
+  scan_msg.intensities.size = 0;
+  scan_msg.intensities.capacity = 0;
+
+  rcl_publish(&scan_pub, &scan_msg, NULL);
+  
+  int valid_points = 0;
+  for(int i=0; i<PUBLISHED_RESOLUTION; i++) {
+    if (pub_ranges[i] > 0.15f) valid_points++;
+  }
+  Serial.print("[SCAN] Published! Gecerli LiDAR noktasi: ");
+  Serial.print(valid_points);
+  Serial.print("/");
+  Serial.println(PUBLISHED_RESOLUTION);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// IMU YAYINLAMA
+// ═══════════════════════════════════════════════════════════════════════════════
+void publish_imu() {
+  int64_t now_ns = rmw_uros_epoch_nanos();
+  imu_msg.header.stamp.sec     = (int32_t)(now_ns / 1000000000LL);
+  imu_msg.header.stamp.nanosec = (uint32_t)(now_ns % 1000000000LL);
+  imu_msg.header.frame_id.data = (char*)"imu_link";
+  imu_msg.header.frame_id.size = 8;
+  imu_msg.header.frame_id.capacity = 9;
+
+  // İvme - Yön Düzeltmesi (İleri:-Z, Sol:+Y, Yukarı:+X) - Fiziksel montaja göre
+  imu_msg.linear_acceleration.x = -mpu.getAccZ() * GRAVITY_CONSTANT; 
+  imu_msg.linear_acceleration.y = mpu.getAccY() * GRAVITY_CONSTANT;  
+  imu_msg.linear_acceleration.z = mpu.getAccX() * GRAVITY_CONSTANT;  
+
+  // Dönüş - Drift Filtresi ve Eksen Eşleştirme (Z ekseni dönüşü fiziksel Y ekseninden geliyor)
+  float raw_yaw = mpu.getGyroY() * DEG_TO_RAD; 
+  if (fabsf(raw_yaw) < GYRO_DEADZONE) raw_yaw = 0.0f;
+
+  imu_msg.angular_velocity.x = -mpu.getGyroZ() * DEG_TO_RAD; 
+  imu_msg.angular_velocity.y = mpu.getGyroX() * DEG_TO_RAD;  
+  imu_msg.angular_velocity.z = raw_yaw;
+
+  imu_msg.orientation_covariance[0] = -1.0;
+  imu_msg.angular_velocity_covariance[0] = 0.01;
+  imu_msg.angular_velocity_covariance[4] = 0.01;
+  imu_msg.angular_velocity_covariance[8] = 0.01;
+  imu_msg.linear_acceleration_covariance[0] = 0.1;
+  imu_msg.linear_acceleration_covariance[4] = 0.1;
+  imu_msg.linear_acceleration_covariance[8] = 0.1;
+
+  rcl_publish(&imu_pub, &imu_msg, NULL);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ROS2 CALLBACK'LER
+// ═══════════════════════════════════════════════════════════════════════════════
+void twist_callback(const void *msgin) {
+  const geometry_msgs__msg__Twist *msg = (const geometry_msgs__msg__Twist *)msgin;
+  target_linear  = (float)msg->linear.x;
+  target_angular = (float)msg->angular.z;
+  last_cmd_time  = millis();
+}
+
+void scan_ctrl_callback(const void *msgin) {
+  const std_msgs__msg__Bool *msg = (const std_msgs__msg__Bool *)msgin;
+  scanning_active = msg->data;
+
+  if (scanning_active) {
+    drive_motors_off();
+    current_step = 0;
+    step_dir = 1;
+    isr_step_dir = 1;
+    stepPhase = 0;
+    isr_step_count = 0;
+    for (int i = 0; i < NUM_SCAN_POINTS; i++) raw_ranges[i] = 0.0f;
+    scan_start_nanos = rmw_uros_epoch_nanos();
+    
+    // Taramaya başlamadan önce biriken eski LiDAR çöplerini temizle
+    while(tfSerial.available()) tfSerial.read();
+    
+    is_scanning = true;
+    stepper_timer_start();
+    Serial.println("[SCAN] Started by navigator");
+  } else {
+    is_scanning = false;
+    stepper_timer_stop();
+    Serial.println("[SCAN] Stopped by navigator");
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// MICRO-ROS ENTITY
+// ═══════════════════════════════════════════════════════════════════════════════
+bool create_entities() {
+  allocator = rcl_get_default_allocator();
+
+  rcl_init_options_t init_options = rcl_get_zero_initialized_init_options();
+  if (rcl_init_options_init(&init_options, allocator) != RCL_RET_OK) return false;
+  if (rclc_support_init_with_options(&support, 0, NULL, &init_options, &allocator) != RCL_RET_OK) return false;
+  if (rclc_node_init_default(&node, "sentrio_esp32", "", &support) != RCL_RET_OK) return false;
+
+  if (rclc_publisher_init_default(&scan_pub, &node,
+    ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, LaserScan), "/scan") != RCL_RET_OK) return false;
+
+  if (rclc_publisher_init_default(&imu_pub, &node,
+    ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Imu), "/imu/data_raw") != RCL_RET_OK) return false;
+
+  if (rclc_subscription_init_default(&twist_sub, &node,
+    ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist), "/cmd_vel") != RCL_RET_OK) return false;
+
+  if (rclc_subscription_init_default(&scan_ctrl_sub, &node,
+    ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Bool), "/scan_control") != RCL_RET_OK) return false;
+
+  if (rclc_executor_init(&executor, &support.context, 2, &allocator) != RCL_RET_OK) return false;
+  rclc_executor_add_subscription(&executor, &twist_sub, &twist_msg, &twist_callback, ON_NEW_DATA);
+  rclc_executor_add_subscription(&executor, &scan_ctrl_sub, &scan_ctrl_msg, &scan_ctrl_callback, ON_NEW_DATA);
+
+  return true;
+}
+
+void destroy_entities() {
+  rcl_subscription_fini(&twist_sub, &node);
+  rcl_subscription_fini(&scan_ctrl_sub, &node);
+  rcl_publisher_fini(&scan_pub, &node);
+  rcl_publisher_fini(&imu_pub, &node);
+  rclc_executor_fini(&executor);
+  rcl_node_fini(&node);
+  rclc_support_fini(&support);
+}
+
+void led_blink(int interval_ms) {
+  unsigned long now = millis();
+  if (now - last_led_time >= (unsigned long)interval_ms) {
+    led_state = !led_state;
+    digitalWrite(ONBOARD_LED, led_state);
+    last_led_time = now;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SETUP
+// ═══════════════════════════════════════════════════════════════════════════════
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\n[SENTRİO] Firmware v1.0 başlatılıyor...");
+
+  pinMode(ONBOARD_LED, OUTPUT);
+  digitalWrite(ONBOARD_LED, LOW);
+
+  for (int i = 0; i < 4; i++) {
+    pinMode(stepPins[i], OUTPUT);
+    digitalWrite(stepPins[i], LOW);
+  }
+
+  pinMode(MOT_L_IN1, OUTPUT); pinMode(MOT_L_IN2, OUTPUT);
+  pinMode(MOT_R_IN1, OUTPUT); pinMode(MOT_R_IN2, OUTPUT);
+  pinMode(MOT_STBY, OUTPUT);
+  digitalWrite(MOT_STBY, HIGH);
+
+  ledcAttach(MOT_L_PWM, 5000, 8);
+  ledcAttach(MOT_R_PWM, 5000, 8);
+  drive_motors_off();
+
+  Wire.begin(21, 22);
+  Wire.setClock(400000);
+  mpu.begin();
+  Serial.println("[MPU6050] Kalibrasyon başlıyor (1sn)...");
+  delay(1000);
+  mpu.calcOffsets();
+  Serial.println("[MPU6050] Kalibrasyon tamamlandı.");
+
+  tfSerial.begin(115200, SERIAL_8N1, TFMINI_RX, TFMINI_TX);
+  delay(100);
+  while (tfSerial.available()) tfSerial.read();
+
+  for (int i = 0; i < NUM_SCAN_POINTS; i++) raw_ranges[i] = 0.0f;
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  set_microros_wifi_transports(WIFI_SSID, WIFI_PASS, AGENT_IP, AGENT_PORT);
+  delay(2000);
+
+  ros_state = WAITING_AGENT;
+  Serial.println("[SENTRİO] Setup tamamlandı. Agent bekleniyor...");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// LOOP
+// ═══════════════════════════════════════════════════════════════════════════════
+// En son okunan gecerli mesafe
+float global_last_range = 0.0f;
+
+void loop() {
+  unsigned long now = millis();
+
+  // 1. TFMini'yi her dongu adiminda durmaksizin oku (Test kodundaki gibi tam hizli poll)
+  float current_range = read_tfmini();
+  if (current_range > 0.0f) {
+    global_last_range = current_range;
+  }
+
+  // 2. MPU6050'yi her dongu adiminda durmaksizin guncelle
+  // (Bu kütüphanenin jiroskop verilerini entegre edip drift'i engellemesi için şarttır!)
+  mpu.update();
+
+  switch (ros_state) {
+
+    case WAITING_AGENT:
+      led_blink(500);
+      if (rmw_uros_ping_agent(200, 1) == RMW_RET_OK) {
+        ros_state = AGENT_AVAILABLE;
+        Serial.println("[ROS] Agent bulundu!");
+      }
+      break;
+
+    case AGENT_AVAILABLE:
+      led_blink(100);
+      if (create_entities()) {
+        Serial.println("[ROS] Bağlandı!");
+        digitalWrite(ONBOARD_LED, HIGH);
+        connect_time = millis();
+        
+        // Zaman senkronizasyonu (TF ve rviz2 sorunlarını çözer!)
+        for (int i = 0; i < 3; i++) {
+            rmw_uros_sync_session(1000);
+            if (rmw_uros_epoch_nanos() > 10000000000LL) {
+                Serial.println("[ROS] Zaman senkronizasyonu BASARILI!");
+                break;
+            }
+            Serial.println("[ROS] Zaman senkronizasyonu denendi...");
+            delay(10);
+        }
+        
+        ros_state = AGENT_CONNECTED;
+
+        current_step = 0;
+        step_dir = 1;
+        isr_step_dir = 1;
+        stepPhase = 0;
+        isr_step_count = 0;
+        for (int i = 0; i < NUM_SCAN_POINTS; i++) raw_ranges[i] = 0.0f;
+        scan_start_nanos = rmw_uros_epoch_nanos();
+        
+        while(tfSerial.available()) tfSerial.read();
+        
+        is_scanning = true;
+        scanning_active = true;
+        stepper_timer_start();
+        Serial.println("[SCAN] İlk tarama başladı.");
+      } else {
+        ros_state = WAITING_AGENT;
+        Serial.println("[ROS] Entity oluşturulamadı, tekrar deneniyor...");
+      }
+      break;
+
+    case AGENT_CONNECTED: {
+      if (millis() - connect_time > 5000) {
+        if (rmw_uros_ping_agent(200, 1) != RMW_RET_OK) {
+          Serial.println("[ROS] Agent kaybedildi!");
+          is_scanning = false;
+          stepper_timer_stop();
+          drive_motors_off();
+          destroy_entities();
+          ros_state = AGENT_DISCONNECTED;
+          break;
+        }
+      }
+
+      static unsigned long last_imu = 0;
+      if (now - last_imu >= 100) { // 10 Hz yayınlama frekansı
+        last_imu = now;
+        publish_imu();
+      }
+
+      update_motors();
+
+      if (is_scanning) {
+        int steps_taken = 0;
+        portENTER_CRITICAL(&step_mux);
+        steps_taken    = isr_step_count;
+        isr_step_count = 0;
+        portEXIT_CRITICAL(&step_mux);
+
+        if (steps_taken > 0) {
+          float range = global_last_range;
+          int prev_step = current_step;
+          current_step += step_dir * steps_taken;
+
+          int from_idx = constrain((abs(prev_step) * NUM_SCAN_POINTS) / STEPS_PER_REV, 0, NUM_SCAN_POINTS - 1);
+          int to_idx   = constrain((abs(current_step) * NUM_SCAN_POINTS) / STEPS_PER_REV, 0, NUM_SCAN_POINTS - 1);
+          int lo = min(from_idx, to_idx);
+          int hi = max(from_idx, to_idx);
+          for (int i = lo; i <= hi; i++) {
+            if (range > 0.05f || raw_ranges[i] < 0.05f) {
+              raw_ranges[i] = range;
+            }
+          }
+
+          bool scan_done = (step_dir > 0 && current_step >= STEPS_PER_REV)
+                        || (step_dir < 0 && current_step <= 0);
+
+          if (scan_done) {
+            stepper_timer_stop();
+            publish_scan();
+
+            step_dir *= -1;
+            isr_step_dir = step_dir;
+            isr_step_count = 0;
+
+            for (int i = 0; i < NUM_SCAN_POINTS; i++) raw_ranges[i] = 0.0f;
+            scan_start_nanos = rmw_uros_epoch_nanos();
+
+            Serial.print("[SCAN] Tamamlandı. Yeni yön: ");
+            Serial.println(step_dir);
+
+            if (scanning_active) {
+              delay(1500);
+              // Yeni tarama baslamadan UART buffer'i temizle
+              while(tfSerial.available()) tfSerial.read();
+              stepper_timer_start();
+            } else {
+              is_scanning = false;
+            }
+          }
+        }
+      }
+      
+      rclc_executor_spin_some(&executor, RCL_MS_TO_NS(1));
+      break;
+    }
+
+    case AGENT_DISCONNECTED:
+      led_blink(500);
+      if (now - last_led_time > 2000) {
+        ros_state = WAITING_AGENT;
+        Serial.println("[ROS] Tekrar deneniyor...");
+      }
+      break;
+  }
+}

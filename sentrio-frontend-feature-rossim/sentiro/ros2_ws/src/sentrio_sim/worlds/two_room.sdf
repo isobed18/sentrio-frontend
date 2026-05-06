@@ -1,0 +1,81 @@
+<?xml version="1.0"?>
+<!--
+SENTRIO Two-Room World — iki oda + bir kapi.
+Dis duvar 6x4 m. Ortada bir bolme duvari, ortasinda 80cm kapi.
+Robot bir odadan digerine kapidan gecmek zorunda.
+-->
+<sdf version="1.10">
+  <world name="sentrio_two_room">
+    <physics name="1ms" type="ode">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+    <plugin filename="gz-sim-physics-system"           name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system"     name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-contact-system"           name="gz::sim::systems::Contact"/>
+    <gravity>0 0 -9.8</gravity>
+    <light type="directional" name="sun"><pose>0 0 10 0 0 0</pose>
+      <diffuse>1 1 1 1</diffuse><direction>-0.3 -0.5 -1</direction></light>
+
+    <model name="ground_plane"><static>true</static>
+      <link name="l">
+        <collision name="c"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry></collision>
+        <visual name="v"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+          <material><diffuse>0.55 0.55 0.55 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- DIS DUVARLAR (6x4 m) -->
+    <model name="wall_n"><static>true</static><pose>0 2.0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>6.2 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>6.2 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="wall_s"><static>true</static><pose>0 -2.0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>6.2 0.1 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>6.2 0.1 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="wall_e"><static>true</static><pose>3.0 0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 4.0 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 4.0 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+    <model name="wall_w"><static>true</static><pose>-3.0 0 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 4.0 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 4.0 1.0</size></box></geometry>
+          <material><diffuse>0.8 0.8 0.85 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- BOLME DUVARI: x=0, y=[+2..-2] kapi 80cm (y=+0.4..-0.4 acik)
+         Kuzey parca: y=[+2.0..+0.4] uzunluk 1.6, center y=1.2
+         Guney parca: y=[-0.4..-2.0] uzunluk 1.6, center y=-1.2 -->
+    <model name="divider_n"><static>true</static><pose>0 1.2 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 1.6 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 1.6 1.0</size></box></geometry>
+          <material><diffuse>0.6 0.6 0.65 1</diffuse></material></visual></link>
+    </model>
+    <model name="divider_s"><static>true</static><pose>0 -1.2 0.5 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.1 1.6 1.0</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.1 1.6 1.0</size></box></geometry>
+          <material><diffuse>0.6 0.6 0.65 1</diffuse></material></visual></link>
+    </model>
+
+    <!-- ENGELLER -->
+    <model name="obs_box1"><static>true</static><pose>-2.0 1.0 0.15 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><box><size>0.3 0.3 0.3</size></box></geometry></collision>
+        <visual name="v"><geometry><box><size>0.3 0.3 0.3</size></box></geometry>
+          <material><diffuse>0.9 0.4 0.1 1</diffuse></material></visual></link>
+    </model>
+    <model name="obs_cyl1"><static>true</static><pose>2.0 -1.0 0.20 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><cylinder><radius>0.15</radius><length>0.4</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.15</radius><length>0.4</length></cylinder></geometry>
+          <material><diffuse>0.4 0.7 0.1 1</diffuse></material></visual></link>
+    </model>
+    <model name="obs_cyl2"><static>true</static><pose>1.5 1.5 0.20 0 0 0</pose>
+      <link name="l"><collision name="c"><geometry><cylinder><radius>0.12</radius><length>0.4</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.12</radius><length>0.4</length></cylinder></geometry>
+          <material><diffuse>0.7 0.2 0.7 1</diffuse></material></visual></link>
+    </model>
+  </world>
+</sdf>
