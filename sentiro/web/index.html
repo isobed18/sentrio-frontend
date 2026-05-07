@@ -567,25 +567,61 @@ function testMotor(type) {
 }
 
 // ═════════════════════════════════════════════════════════════════════
-// WASD klavye kontrolü (manuel modda)
+// WASD klavye kontrolu (manuel modda) - oyun gibi: aynı anda kombinasyon,
+// surekli 50ms yayin (ESP32 watchdog beslenir, paket kaybi etkilemez).
 // ═════════════════════════════════════════════════════════════════════
+const pressedKeys = new Set();
+const KEY_LIN = 0.20;     // m/s ileri/geri
+const KEY_ANG = 1.20;     // rad/s donus
+
 document.addEventListener('keydown', (e) => {
-    if (!document.getElementById('btnManual').classList.contains('active')) return;
-    let lin = 0, ang = 0;
     const k = e.key.toLowerCase();
-    if (k === 'w') lin = 0.2;
-    else if (k === 's') lin = -0.2;
-    else if (k === 'a') ang = 1.0;
-    else if (k === 'd') ang = -1.0;
-    else return;
-    cmdVelPub.publish(new ROSLIB.Message({ linear:{x:lin,y:0,z:0}, angular:{x:0,y:0,z:ang} }));
+    if (!['w','a','s','d'].includes(k)) return;
+    // Manuel mod degilse otomatik gec (kullanici hareket istiyor)
+    if (!document.getElementById('btnManual').classList.contains('active')) {
+        if (typeof setMode === 'function') setMode('MANUAL');
+    }
+    pressedKeys.add(k);
+    e.preventDefault();
 });
+
 document.addEventListener('keyup', (e) => {
-    if (!document.getElementById('btnManual').classList.contains('active')) return;
-    if (['w','a','s','d'].includes(e.key.toLowerCase())) {
-        cmdVelPub.publish(new ROSLIB.Message({ linear:{x:0,y:0,z:0}, angular:{x:0,y:0,z:0} }));
+    const k = e.key.toLowerCase();
+    if (['w','a','s','d'].includes(k)) {
+        pressedKeys.delete(k);
+        e.preventDefault();
     }
 });
+
+// Pencere focus kaybinda tum tuslari birak (yapisik kalmayi onle)
+window.addEventListener('blur', () => { pressedKeys.clear(); });
+
+// Surekli yayin dongusu - 50ms (20 Hz) - ESP32 watchdog 500ms; rahat besleme
+let lastKbCmd = { lin: 0, ang: 0, ts: 0 };
+setInterval(() => {
+    const isManual = document.getElementById('btnManual').classList.contains('active');
+    if (!isManual) return;
+
+    let lin = 0, ang = 0;
+    if (pressedKeys.has('w')) lin += KEY_LIN;
+    if (pressedKeys.has('s')) lin -= KEY_LIN;
+    if (pressedKeys.has('a')) ang += KEY_ANG;
+    if (pressedKeys.has('d')) ang -= KEY_ANG;
+
+    const now = Date.now();
+    const changed = (lin !== lastKbCmd.lin || ang !== lastKbCmd.ang);
+    const idle    = (lin === 0 && ang === 0);
+
+    // Hareket varsa surekli yayinla, hicbir tus basili degilse 200ms'de bir
+    // "stop" yayinla (watchdog garanti) ve sonra kes
+    if (!idle || changed || (now - lastKbCmd.ts > 200)) {
+        cmdVelPub.publish(new ROSLIB.Message({
+            linear:  { x: lin, y: 0, z: 0 },
+            angular: { x: 0,   y: 0, z: ang }
+        }));
+        lastKbCmd = { lin, ang, ts: now };
+    }
+}, 50);
 
 // ═════════════════════════════════════════════════════════════════════
 // Log

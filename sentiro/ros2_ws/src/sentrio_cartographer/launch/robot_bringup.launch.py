@@ -51,8 +51,15 @@ def generate_launch_description():
         output='screen',
     )
 
-    # ── 2. Static TF base_link -> laser_frame, imu_link ───────────────
-    # Gercek robot fiziksel olcumler — firmware'in MPU6050 montajiyla uyumlu
+    # ── 2. Static TF ──────────────────────────────────────────────────
+    # base_footprint -> base_link (Cartographer published_frame=base_footprint)
+    # Duz zeminde base_footprint ile base_link identity transform
+    tf_footprint = Node(
+        package='tf2_ros', executable='static_transform_publisher',
+        name='footprint_to_base',
+        arguments=['--x', '0.0', '--y', '0.0', '--z', '0.0',
+                   '--frame-id', 'base_footprint', '--child-frame-id', 'base_link'],
+    )
     tf_laser = Node(
         package='tf2_ros', executable='static_transform_publisher',
         name='base_to_laser',
@@ -100,13 +107,13 @@ def generate_launch_description():
     # ── 6. Rosbridge web UI ───────────────────────────────────────────
     rosbridge = ExecuteProcess(
         cmd=['ros2', 'launch', 'rosbridge_server', 'rosbridge_websocket_launch.xml',
-             'port:=', rosbridge_port],
+             ['port:=', rosbridge_port]],
         output='screen',
     )
 
     return LaunchDescription([rmw_env] + declare_args + [
         micro_agent,
-        tf_laser, tf_imu,
+        tf_footprint, tf_laser, tf_imu,
         cartographer, occupancy_grid,
         online_nav, map_kroki,
         rosbridge,

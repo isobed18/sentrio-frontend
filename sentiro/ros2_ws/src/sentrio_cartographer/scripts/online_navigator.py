@@ -57,7 +57,9 @@ class OnlineNavigator(Node):
     STATE_COMPLETE           = "MAPPING_COMPLETE"
 
     # Hareket parametreleri
-    SCAN_DURATION       = 8.0
+    # SCAN_DURATION: ESP32 step motor 1 tam tur ~12.3s + 1.5s pause = 14s.
+    # Bu sureden kisa olursa motor tarama tamamlamadan dururuyor → kablo sarilir.
+    SCAN_DURATION       = 14.0
     COLLISION_DISTANCE  = 0.30      # 30cm — robot path takip ederken bu sinire ASLA dusmeyecek
     COLLISION_MIN_VALID = 0.20
     DRIVE_SPEED         = 0.13
@@ -106,6 +108,7 @@ class OnlineNavigator(Node):
         self.robot_yaw = 0.0
         self.have_odom = False
         self.mode = "AUTO"
+        self._manual_override_until = 0.0  # frontend WASD aktifken navigator cmd_vel gondermez
 
         # Velocity smoother durum
         self.target_v = 0.0
@@ -137,9 +140,10 @@ class OnlineNavigator(Node):
         self.create_subscription(OccupancyGrid, '/map',          self.map_cb,   10)
         self.create_subscription(Imu,           '/imu/data_raw', self.imu_cb,   10)
         self.create_subscription(Odometry,      '/odom',         self.odom_cb,  10)
-        self.create_subscription(String,        '/mode',         self.mode_cb,  10)
+        self.create_subscription(String,        '/robot_mode',   self.mode_cb,  10)
         self.create_subscription(PoseStamped,   '/goal_pose',    self.goal_cb,  10)
         self.create_subscription(Empty,         '/cancel_goal',  self.cancel_goal_cb, 10)
+        self.create_subscription(Empty,         '/manual_override', self.manual_override_cb, 10)
 
         # TF buffer (Cartographer'in map->base_footprint TF'ini izlemek icin)
         # Robot dunya pozunu /odom yerine map frame'den okuyacak
@@ -184,7 +188,17 @@ class OnlineNavigator(Node):
         self.have_odom = True
 
     def mode_cb(self, msg):
-        self.mode = msg.data.strip().upper()
+        raw = msg.data.strip().upper()
+        # ESP32 "AUTONOMOUS" yayinlar, navigator "AUTO" bekler — normalize et
+        new_mode = "AUTO" if raw == "AUTONOMOUS" else raw
+        # ESP32 MANUAL yayinladiysa AMA navigator aktif hedef/path varsa
+        # bu MANUAL navigator'in kendi cmd_vel'inden kaynakli eski bir echo.
+        # Navigator kendi modunu degiştirmemeli — firmware tarafinda duzeltildi
+        # ama ek guvenlik olarak burada da koru.
+        if new_mode == "MANUAL" and (self.user_goal is not None or self.current_path):
+            self.get_logger().info(f'[MOD] ESP32 MANUAL echo ignorlandı (aktif hedef/path var)')
+            return
+        self.mode = new_mode
         self.get_logger().info(f'[MOD] {self.mode}')
         if self.mode == "AUTO" and self.state == self.STATE_COMPLETE:
             self.state = self.STATE_SCANNING
@@ -196,6 +210,9 @@ class OnlineNavigator(Node):
         gy = msg.pose.position.y
         self.user_goal = (gx, gy)
         self.get_logger().info(f'[GOAL] Yeni hedef: ({gx:.2f}, {gy:.2f}) (eski state/path resetlendi)')
+        # KULLANICI HEDEF SECTI -> mode'u AUTO'ya zorla. ESP32 MANUAL'de takilibsa
+        # bile navigator'in komut verebilmesi icin gerekli.
+        self.mode = "AUTO"
         # YENI HEDEF GELDIGINDE TUM ESKI DURUMU SIFIRLA
         self.stop_scanning()
         self.current_path = []
@@ -226,32 +243,72 @@ class OnlineNavigator(Node):
         self.state = self.STATE_SCANNING
         self.start_scanning()
 
+    def manual_override_cb(self, msg):
+        """Frontend WASD aktif — navigator 2 saniye cmd_vel gondermesin.
+        Her WASD basilisinda bu tetiklenir, 2sn timeout otomatik biter."""
+        self._manual_override_until = time.time() + 2.0
+        # Aktif path/hedefi KORU — sadece cmd_vel'i duraklat.
+        # Kullanici birakinca navigator kaldigi yerden devam eder.
+        self.target_v = 0.0
+        self.target_w = 0.0
+
     # ─── FSM ──────────────────────────────────────────────────────────────
     def _update_pose_from_tf(self):
         """Cartographer'in map->base_footprint TF'inden robot dunya pozunu al.
-        TF yoksa /odom callback'inden gelen pos'u kullan (fallback)."""
+        TF yoksa cmd_vel + IMU ile dead-reckoning extrapolation."""
+        # Once TF dene
         try:
             t = self.tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
-            self.robot_x = t.transform.translation.x
-            self.robot_y = t.transform.translation.y
+            new_x = t.transform.translation.x
+            new_y = t.transform.translation.y
             q = t.transform.rotation
-            self.robot_yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
+            new_yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
+            # TF guncel mi? Aynı pose 3+ saniyedir geliyorsa stale, dead-reckoning kullan
+            if (not self.have_map_tf or
+                abs(new_x - self.robot_x) > 1e-4 or
+                abs(new_y - self.robot_y) > 1e-4 or
+                abs(new_yaw - self.robot_yaw) > 1e-3):
+                self.robot_x = new_x
+                self.robot_y = new_y
+                self.robot_yaw = new_yaw
+                self._last_tf_update_t = time.time()
             self.have_map_tf = True
+            self._tf_pose_x = new_x
+            self._tf_pose_y = new_y
+            self._tf_pose_yaw = new_yaw
         except (LookupException, ConnectivityException, ExtrapolationException):
-            # TF yok — /odom fallback (have_odom True ise odom_cb pose'u set eder)
             pass
 
+        # DEAD RECKONING: cmd_vel'i integre et — TF cok seyrek (scan rate 0.07Hz)
+        # gelmedigi zamanlarda smooth pozisyon takibi
+        now = time.time()
+        if not hasattr(self, '_dr_last_t') or self._dr_last_t is None:
+            self._dr_last_t = now
+            return
+        dt = now - self._dr_last_t
+        self._dr_last_t = now
+        if dt > 0.5 or dt <= 0:
+            return  # cok uzun ara → guvensiz, atla
+        # Cmd_vel'den linear/angular hiz al (suanki uygulanan)
+        v = float(self.current_v)
+        w = float(self.current_w)
+        if abs(v) < 1e-4 and abs(w) < 1e-4:
+            return  # robot hareket etmiyor
+        # Yaw guncelle, sonra forward direction'da pozisyonu integral et
+        self.robot_yaw += w * dt
+        self.robot_yaw = self.normalize_angle(self.robot_yaw)
+        self.robot_x += v * math.cos(self.robot_yaw) * dt
+        self.robot_y += v * math.sin(self.robot_yaw) * dt
+
     def fsm_loop(self):
-        # Robot pozunu MAP frame'den oku (Cartographer SLAM cikarsi)
+        # Robot pozunu MAP frame'den oku + dead-reckoning ile akiciligi sagla
+        # ONEMLI: Pose guncelleme DAIMA yapilir (mode ne olursa olsun).
+        # Aksi halde manuel modda frontend pozisyon alamaz.
         self._update_pose_from_tf()
 
-        if self.mode != "AUTO":
-            self.target_v = 0.0
-            self.target_w = 0.0
-            self._apply_velocity_smoothing()
-            return
-
-        # Durum bilgisini yayınla
+        # Durum bilgisini DAIMA yayınla (mode ne olursa olsun).
+        # Frontend robot pozisyonunu navigator_state JSON'dan okuyor.
+        # Manuel moddayken de pozisyon guncellemesi gerekli.
         state_msg = String()
         state_msg.data = json.dumps({
             "state": self.state,
@@ -262,8 +319,24 @@ class OnlineNavigator(Node):
             "no_frontier": self.no_frontier_count,
             "has_goal": self.user_goal is not None,
             "path_len": len(self.current_path),
+            "mode": self.mode,
         })
         self.state_pub.publish(state_msg)
+
+        if self.mode != "AUTO":
+            self.target_v = 0.0
+            self.target_w = 0.0
+            self._apply_velocity_smoothing()
+            self._publish_markers()
+            return
+
+        # Frontend WASD aktifse navigator FSM'i duraklat (cmd_vel catismasi onlenir)
+        if time.time() < self._manual_override_until:
+            self.target_v = 0.0
+            self.target_w = 0.0
+            self._apply_velocity_smoothing()
+            self._publish_markers()
+            return
 
         if self.state == self.STATE_SCANNING:
             self._fsm_scanning()
@@ -383,6 +456,11 @@ class OnlineNavigator(Node):
         if self.user_goal is None:
             self.state = self.STATE_SCANNING
             self.start_scanning()
+            return
+
+        # Robot pozisyonu henuz alinmadiysa bekle (TF veya odom gelmeli)
+        if not self.have_map_tf and not self.have_odom:
+            self.get_logger().warn('[GOAL] Robot pozu yok (TF/odom bekleniyor)...', throttle_duration_sec=3.0)
             return
 
         # Collision olduysa RECOVERY state'ine gec — robot geri gitsin + donsun.
@@ -577,10 +655,12 @@ class OnlineNavigator(Node):
                 obs_inflated |= shifted
 
         frontiers = []
+        # Cartographer occupancy: -1=unknown, 0..60=free-ish, >=60=blocked
+        # SADECE grid==0 cok katidir, kismen gozlenmis 1-59 hucreleri free say
         for y in range(1, h - 1):
             for x in range(1, w - 1):
-                # bos hucre (free) olmali ve engelden inflated mesafede degil
-                if grid[y, x] != 0 or obs_inflated[y, x]:
+                v = grid[y, x]
+                if v < 0 or v >= self.OCCUPANCY_BLOCKED_THR or obs_inflated[y, x]:
                     continue
                 neigh = [grid[y-1,x], grid[y+1,x], grid[y,x-1], grid[y,x+1]]
                 if -1 in neigh:
@@ -601,16 +681,28 @@ class OnlineNavigator(Node):
         # frontier'lari tercih et. Mesafe penalty cok agresif olmasin.
         best = None
         best_score = -1.0
+        # Mesafe filtresi: cok yakin (kendi govdesi) veya cok uzak (haritadan disari)
+        # 15m'ye kadar tut — kucuk haritalarda da frontier bulunsun
         for cluster in valid:
             cx = sum(p[0] for p in cluster) / len(cluster)
             cy = sum(p[1] for p in cluster) / len(cluster)
             d = math.hypot(cx - self.robot_x, cy - self.robot_y)
-            if d < 0.25 or d > 8.0:
+            if d < 0.20 or d > 15.0:
                 continue
             score = len(cluster) / (d + 1.0)
             if score > best_score:
                 best_score = score
                 best = (cx, cy)
+        # Hicbir cluster eslesmediyse en yakin valid cluster'i ver (fallback)
+        if best is None and valid:
+            min_d = float('inf')
+            for cluster in valid:
+                cx = sum(p[0] for p in cluster) / len(cluster)
+                cy = sum(p[1] for p in cluster) / len(cluster)
+                d = math.hypot(cx - self.robot_x, cy - self.robot_y)
+                if d < min_d and d > 0.20:
+                    min_d = d
+                    best = (cx, cy)
         return best
 
     def cluster_points(self, points, threshold):
