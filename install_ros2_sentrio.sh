@@ -38,10 +38,10 @@ ros2 run micro_ros_setup build_agent.sh
 
 # 4. Proje Workspace Hazırlığı
 echo "4. SENTRİO Proje Workspace oluşturuluyor ve derleniyor..."
-# /mnt/c den dosyaları kopyala
+# Windows dizininden symlink oluşturarak güncel değişikliklerin yansımasını sağla
 rm -rf ~/sentrio_ws
 mkdir -p ~/sentrio_ws
-cp -r /mnt/c/Users/ishak/sentrio-frontend/sentiro/ros2_ws/src ~/sentrio_ws/
+ln -s /mnt/c/Users/ishak/sentrio-frontend/sentiro/ros2_ws/src ~/sentrio_ws/src
 
 cd ~/sentrio_ws
 source /opt/ros/jazzy/setup.bash
@@ -49,7 +49,8 @@ source ~/micro_ros_ws/install/local_setup.bash
 colcon build --symlink-install
 
 echo "=== KURULUM TAMAMLANDI! ==="
-echo "Kullanmak için terminalinize şu satırı ekleyebilirsiniz (~/.bashrc):"
+echo "Kullanmak için terminalinize şu komutları her seferinde girmelisiniz:"
 echo "source /opt/ros/jazzy/setup.bash"
+echo "source ~/micro_ros_ws/install/setup.bash"
 echo "source ~/sentrio_ws/install/setup.bash"
 echo "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp"

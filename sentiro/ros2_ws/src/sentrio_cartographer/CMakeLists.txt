@@ -8,7 +8,6 @@ install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/config)
 install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch)
 install(PROGRAMS
   scripts/online_navigator.py
-  scripts/offline_wander.py
   scripts/map_kroki.py
   scripts/realistic_scan_throttler.py
   DESTINATION lib/${PROJECT_NAME}

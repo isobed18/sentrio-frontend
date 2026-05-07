@@ -46,6 +46,7 @@ def quat_to_yaw(q):
     return math.atan2(siny_cosp, cosy_cosp)
 
 
+
 class OnlineNavigator(Node):
     # State machine
     STATE_SCANNING           = "SCANNING"
@@ -59,27 +60,22 @@ class OnlineNavigator(Node):
     # Hareket parametreleri
     # SCAN_DURATION: ESP32 step motor 1 tam tur ~12.3s + 1.5s pause = 14s.
     # Bu sureden kisa olursa motor tarama tamamlamadan dururuyor → kablo sarilir.
-    SCAN_DURATION       = 14.0
-    COLLISION_DISTANCE  = 0.30      # 30cm — robot path takip ederken bu sinire ASLA dusmeyecek
-    COLLISION_MIN_VALID = 0.20
-    DRIVE_SPEED         = 0.13
-    TURN_SPEED          = 0.5
+    SCAN_DURATION       = 15.0
+    COLLISION_DISTANCE  = 0.10      # 10cm — robot (7cm govde) path takip ederken carpmaz
+    COLLISION_MIN_VALID = 0.05
+    DRIVE_SPEED         = 0.25
+    TURN_SPEED          = 1.5
     GOAL_TOLERANCE      = 0.20
     FINAL_GOAL_TOLERANCE = 0.30
     NO_FRONTIER_STREAK  = 10
     # KRITIK: A* path planlamasinda inflate (cell sayisi).
-    # COLLISION_DISTANCE 0.30m = 12 cell (25mm/cell). A* engele 12 cell uzak
-    # yol cizer, robot path takip ederken collision tetiklemez. Boylelikle
-    # ileri-geri sonsuz dongu olusmaz.
-    ROBOT_RADIUS_CELLS  = 12
-    # Frontier secimi icin ayri kucuk inflate — frontier'lar engellere
-    # yakin olabilir (kesfedilecek alan tam orada), bu yuzden frontier
-    # filtrelemede kucuk marj kullanilir. A* yine GENIS marj ile yol
-    # planlar, robot frontier'a guvenle ulaşır.
-    FRONTIER_INFLATE_CELLS = 3
+    # COLLISION_DISTANCE 0.10m = 4 cell (25mm/cell). Degeri 2'ye dusurduk ki dar yerlerden gecebilsin.
+    ROBOT_RADIUS_CELLS  = 2
+    # Frontier secimi icin ayri kucuk inflate 
+    FRONTIER_INFLATE_CELLS = 2
     OCCUPANCY_BLOCKED_THR = 60
-    MAX_ACCEL_V         = 0.3
-    MAX_ACCEL_W         = 1.0
+    MAX_ACCEL_V         = 2.0
+    MAX_ACCEL_W         = 20.0
     REPLAN_COOLDOWN_S   = 1.0
     # Collision recovery: engele yapisinca geri git + don
     RECOVERY_BACKUP_S   = 1.0
@@ -91,7 +87,7 @@ class OnlineNavigator(Node):
 
     def __init__(self):
         super().__init__('sentrio_online_navigator')
-
+        
         # State
         self.state = self.STATE_SCANNING
         self.scan_start_time = None
@@ -108,8 +104,10 @@ class OnlineNavigator(Node):
         self.robot_yaw = 0.0
         self.have_odom = False
         self.mode = "AUTO"
-        self._manual_override_until = 0.0  # frontend WASD aktifken navigator cmd_vel gondermez
-
+        self._desired_scan_state = None
+        self.esp32_connected = False
+        self.last_scan_ctrl_time = 0.0
+        self.scan_ctrl_cooldown = 2.0  # saniye
         # Velocity smoother durum
         self.target_v = 0.0
         self.target_w = 0.0
@@ -143,19 +141,22 @@ class OnlineNavigator(Node):
         self.create_subscription(String,        '/robot_mode',   self.mode_cb,  10)
         self.create_subscription(PoseStamped,   '/goal_pose',    self.goal_cb,  10)
         self.create_subscription(Empty,         '/cancel_goal',  self.cancel_goal_cb, 10)
-        self.create_subscription(Empty,         '/manual_override', self.manual_override_cb, 10)
 
         # TF buffer (Cartographer'in map->base_footprint TF'ini izlemek icin)
         # Robot dunya pozunu /odom yerine map frame'den okuyacak
         self.tf_buffer   = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=True)
         self.have_map_tf = False
+        self.real_w      = 0.0  # IMU'dan gelen gercek donus hizi
 
         # 10 Hz FSM
         self.timer = self.create_timer(0.1, self.fsm_loop)
 
         self.start_scanning()
+        self.get_logger().info('===========================================================')
+        self.get_logger().info('🚀 TEST LOG: DOSYA GÜNCEL! (08 Mayıs 00:15) WSL SYMLINK ÇALIŞIYOR!')
         self.get_logger().info('SENTRIO Online Navigator hazir. /goal_pose ile hedef gonderebilirsiniz.')
+        self.get_logger().info('===========================================================')
 
     # ─── Callbacks ────────────────────────────────────────────────────────
     def scan_cb(self, msg):
@@ -169,6 +170,7 @@ class OnlineNavigator(Node):
         self.grid_info = msg.info
 
     def imu_cb(self, msg):
+        self.esp32_connected = True
         if self.have_odom:
             return
         now = time.time()
@@ -178,6 +180,7 @@ class OnlineNavigator(Node):
         dt = now - self._last_imu_t
         self._last_imu_t = now
         gz = msg.angular_velocity.z
+        self.real_w = gz
         if abs(gz) > 0.03:
             self.robot_yaw += gz * dt
 
@@ -233,14 +236,7 @@ class OnlineNavigator(Node):
         self.state = self.STATE_SCANNING
         self.start_scanning()
 
-    def manual_override_cb(self, msg):
-        """Frontend WASD aktif — navigator 2 saniye cmd_vel gondermesin.
-        Her WASD basilisinda bu tetiklenir, 2sn timeout otomatik biter."""
-        self._manual_override_until = time.time() + 2.0
-        # Aktif path/hedefi KORU — sadece cmd_vel'i duraklat.
-        # Kullanici birakinca navigator kaldigi yerden devam eder.
-        self.target_v = 0.0
-        self.target_w = 0.0
+    # Manual override callback removed
 
     # ─── FSM ──────────────────────────────────────────────────────────────
     def _update_pose_from_tf(self):
@@ -286,8 +282,8 @@ class OnlineNavigator(Node):
         if dt > 0.3 or dt <= 0:
             return
         v = float(self.current_v)
-        w = float(self.current_w)
-        if abs(v) < 1e-4 and abs(w) < 1e-4:
+        w = getattr(self, 'real_w', 0.0)
+        if abs(v) < 1e-4 and abs(w) < 1e-4 and abs(float(self.current_w)) < 1e-4:
             return  # robot duruyor — extrapolation gereksiz
         self.robot_yaw += w * dt
         self.robot_yaw = self.normalize_angle(self.robot_yaw)
@@ -316,13 +312,6 @@ class OnlineNavigator(Node):
             "mode": self.mode,
         })
         self.state_pub.publish(state_msg)
-
-        # Periyodik scan_ctrl resync (UDP loss / brief disconnect dayanikli)
-        if not hasattr(self, '_last_resync_t'):
-            self._last_resync_t = 0.0
-        if time.time() - self._last_resync_t > 2.0:
-            self._last_resync_t = time.time()
-            self._resync_scan_ctrl()
 
         # Manuel mod KALDIRILDI — daima AUTO calis
         if self.state == self.STATE_SCANNING:
@@ -382,51 +371,69 @@ class OnlineNavigator(Node):
         self.cmd_pub.publish(cmd)
 
     def _fsm_scanning(self):
+        if not self.esp32_connected:
+            self.scan_start_time = None
+            return
+
+        now = time.time()
         if self.scan_start_time is None:
-            self.scan_start_time = time.time()
-        # Hızları sıfırla (dur ve tara)
+            self.scan_start_time = now
+            self._publish_scan_ctrl(True)
+
         self.target_v = 0.0
         self.target_w = 0.0
-        if time.time() - self.scan_start_time > self.SCAN_DURATION:
-            self.stop_scanning()
+
+        # Sadece SCAN_DURATION dolduysa ilerle (ama taramayı durdurma!)
+        if now - self.scan_start_time > self.SCAN_DURATION:
             self.state = self.STATE_WAITING_SCAN
+
 
     def _fsm_waiting_scan(self):
         self.target_v = 0.0
         self.target_w = 0.0
+        
+        if not hasattr(self, '_wait_scan_start_t'):
+            self._wait_scan_start_t = time.time()
+            
         if self.occupancy_grid is not None:
             self.state = self.STATE_SELECTING_FRONTIER
+            if hasattr(self, '_wait_scan_start_t'):
+                del self._wait_scan_start_t
+        else:
+            if time.time() - self._wait_scan_start_t > 5.0:
+                self.get_logger().info('[FSM] Harita henuz hazir degil, taramaya devam ediliyor...')
+                # Taramayi durdurmadigimiz icin sadece bekleme suresini resetliyoruz
+                self._wait_scan_start_t = time.time()
 
     def _fsm_selecting_frontier(self):
         if self.user_goal is not None:
+            self.stop_scanning()
             self.state = self.STATE_GOAL_DRIVE
             return
 
         frontier = self.find_best_frontier()
         if frontier is None:
             self.no_frontier_count += 1
-            self.get_logger().warn(f'[FSM] Frontier yok ({self.no_frontier_count}/{self.NO_FRONTIER_STREAK})')
             if self.no_frontier_count >= self.NO_FRONTIER_STREAK:
+                self.stop_scanning()
                 self.state = self.STATE_COMPLETE
-                self.get_logger().info('[FSM] Haritalama TAMAMLANDI.')
+                self.get_logger().info('[FSM] Haritalama TAMAMLANDI!')
             else:
-                self.state = self.STATE_SCANNING
-                self.start_scanning()
+                self.state = self.STATE_SCANNING  # taramaya devam
             return
 
         path = self.plan_astar(frontier)
-        if path is None or len(path) < 2:
+        if not path or len(path) < 2:
             self.no_frontier_count += 1
             self.state = self.STATE_SCANNING
-            self.start_scanning()
             return
 
         self.current_path = path
         self.path_idx = 0
         self.publish_path(path)
         self.no_frontier_count = 0
+        self.stop_scanning()
         self.state = self.STATE_MOVING
-        self.get_logger().info(f'[FSM] Frontier ({frontier[0]:.2f},{frontier[1]:.2f}) -> {len(path)} waypoint')
 
     def _fsm_moving_to_frontier(self):
         if self.check_collision():
@@ -595,7 +602,7 @@ class OnlineNavigator(Node):
         target_yaw = math.atan2(dy, dx)
         yaw_err = self.normalize_angle(target_yaw - self.robot_yaw)
 
-        if abs(yaw_err) > 0.4:
+        if abs(yaw_err) > 0.5:
             self.target_v = 0.0
             self.target_w = self.TURN_SPEED if yaw_err > 0 else -self.TURN_SPEED
         else:
@@ -604,28 +611,25 @@ class OnlineNavigator(Node):
         return True
 
     # ─── Tarama kontrol ──────────────────────────────────────────────────
+    def _publish_scan_ctrl(self, enable: bool):
+        now = time.time()
+        if now - self.last_scan_ctrl_time < self.scan_ctrl_cooldown:
+            return
+        if self._desired_scan_state == enable:
+            return
+        self._desired_scan_state = enable
+        self.last_scan_ctrl_time = now
+        msg = Bool(); msg.data = enable
+        self.scan_ctrl_pub.publish(msg)
+        self.get_logger().info(f'SCAN_CTRL → {"START" if enable else "STOP"}')
+
     def start_scanning(self):
+        self._publish_scan_ctrl(True)
         self.scan_start_time = None
         self.scan_count = 0
-        self._desired_scan_state = True
-        msg = Bool(); msg.data = True
-        self.scan_ctrl_pub.publish(msg)
-        self.target_v = 0.0
-        self.target_w = 0.0
 
     def stop_scanning(self):
-        self._desired_scan_state = False
-        msg = Bool(); msg.data = False
-        self.scan_ctrl_pub.publish(msg)
-        self.scan_start_time = None
-
-    def _resync_scan_ctrl(self):
-        """Periyodik olarak istenen scan durumunu yayinla. UDP/discovery
-        kayipli durumda ESP32'nin senkron kalmasini saglar."""
-        if not hasattr(self, '_desired_scan_state'):
-            return
-        msg = Bool(); msg.data = bool(self._desired_scan_state)
-        self.scan_ctrl_pub.publish(msg)
+        self._publish_scan_ctrl(False)
 
     # ─── Frontier ────────────────────────────────────────────────────────
     def find_best_frontier(self):
@@ -898,11 +902,9 @@ class OnlineNavigator(Node):
         n = len(ranges)
         if n == 0:
             return False
-        # Sadece ön ±30° (n/12 her tarafta)
-        front_end = max(1, n // 12)
-        back_start = n - n // 12
-        # COLLISION_MIN_VALID altindaki okumalar = robot kendi govdesi / sensor paraziti
-        for i in list(range(0, front_end)) + list(range(back_start, n)):
+        # Sadece ön 45° civarı
+        front_end = max(1, n // 8)
+        for i in range(0, front_end):
             r = ranges[i]
             if self.COLLISION_MIN_VALID < r < self.COLLISION_DISTANCE:
                 return True

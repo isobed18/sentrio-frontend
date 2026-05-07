@@ -1,19 +1,13 @@
 /*
- * SENTRİO - Otonom Haritalama Robotu ESP32 Firmware (v1.1 - Half-Step + Hibrit
- * Otonom) Donanım: ESP32-WROOM-32D + TFMini Plus + MPU6050 + 28BYJ-48 +
- * TB6612FNG İletişim: micro-ROS over WiFi/UDP
+ * SENTRİO Firmware v3 — Data Pump
+ * Robot = saf veri pompası. Tüm navigasyon PC tarafında (navigator).
+ * Donanım: ESP32 + TFMini Plus + MPU6050 + 28BYJ-48 + TB6612FNG
+ * İletişim: micro-ROS over WiFi/UDP
  *
- * v1.1 değişiklikleri (step kaçırma fix + offline otonomluk):
- *   - Wave Drive (4 faz) yerine HALF-STEP (8 faz). Tutma momenti ~%50 yüksek.
- *   - STEPS_PER_REV 2048 -> 4096 (half-step çözünürlük 2x).
- *   - STEP_DELAY_US 4000 -> 3000 (333 Hz half-step ~ 167 Hz full-step
- * eşdeğeri).
- *   - Tarama arası delay(1500) yerine non-blocking pause (mpu.update sürekli
- * akar).
- *   - Tarama duruşunda son faz HIGH bırakılarak holding torque uygulanır.
- *   - L0 (acil durdurma): TFMini < SAFETY_HALT_M ise motor kesilir.
- *   - L1 (offline wander): agent kopukken VFH-lite ile çarpmadan dolaşır.
- *   - Mode FSM: E_STOP > MANUAL > AUTONOMOUS, /robot_mode topic'i ile yayın.
+ * Yayınlar: /scan (LaserScan), /imu/data_raw (Imu)
+ * Dinler:   /cmd_vel (Twist), /scan_control (Bool)
+ * L0 acil durdurma: TFMini < 7cm = robot gövdesi → motorlar kesilir
+ * Offline wander YOK, mode FSM YOK.
  */
 
 #include <Arduino.h>
@@ -76,19 +70,8 @@
 #define GYRO_DEADZONE 0.03f
 #define WHEEL_BASE 0.16f
 
-// L0 acil emniyet: bu mesafenin altında (saniye altı tepki) motorlar kesilir.
-#define SAFETY_HALT_M 0.18f
-// L1 wander parametreleri
-#define WANDER_DRIVE_MS 700       // her tarama sonrası ileri itme süresi
-#define WANDER_TURN_MS 900        // hedef sektöre dönüş süresi
-#define WANDER_LINEAR_SPEED 0.30f // motor stalling olmasin diye yuksek
-#define WANDER_TURN_SPEED 1.2f    // donus hizi - PWM yeterince yuksek olsun
-#define VFH_NUM_SECTORS 16
-#define VFH_BLOCK_THRESHOLD_M 0.45f // bu uzaklığın altı engel sayılır
-#define WANDER_HISTORY_LEN 5        // son N secim takibi
-#define WANDER_OPEN_VARIANCE 0.15f  // bu altinda variance -> robot acik alanda
-#define WANDER_OPEN_MIN_M                                                      \
-  1.5f // acik alanda max acikLik bu uzerindeyse rastgele sec
+// L0 acil emniyet: robot govdesi ~7cm, altinda motorlar kesilir.
+#define SAFETY_HALT_M 0.07f
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // GLOBAL NESNELER
@@ -96,14 +79,12 @@
 HardwareSerial tfSerial(2);
 MPU6050 mpu(Wire);
 
-rcl_publisher_t scan_pub, imu_pub, mode_pub;
+rcl_publisher_t scan_pub, imu_pub;
 rcl_subscription_t twist_sub, scan_ctrl_sub;
 sensor_msgs__msg__LaserScan scan_msg;
 sensor_msgs__msg__Imu imu_msg;
 geometry_msgs__msg__Twist twist_msg;
 std_msgs__msg__Bool scan_ctrl_msg;
-std_msgs__msg__String mode_msg;
-char mode_msg_buf[16];
 rclc_executor_t executor;
 rclc_support_t support;
 rcl_allocator_t allocator;
@@ -120,10 +101,6 @@ unsigned long last_led_time = 0;
 bool led_state = false;
 unsigned long connect_time = 0;
 
-// Operasyonel mod (öncelik: E_STOP > MANUAL > AUTONOMOUS)
-enum OpMode { OP_E_STOP, OP_MANUAL, OP_AUTONOMOUS };
-volatile OpMode op_mode = OP_AUTONOMOUS;
-
 float raw_ranges[NUM_SCAN_POINTS];
 float pub_ranges[PUBLISHED_RESOLUTION];
 volatile bool is_scanning = false;
@@ -138,19 +115,7 @@ float target_linear = 0.0f;
 float target_angular = 0.0f;
 unsigned long last_cmd_time = 0;
 
-// L1 wander durumu (offline otonomi)
-enum WanderPhase { WP_IDLE, WP_WAIT_SCAN, WP_TURN, WP_DRIVE };
-WanderPhase wander_phase = WP_IDLE;
-unsigned long wander_phase_started = 0;
-float wander_target_speed_l = 0.0f;
-float wander_target_speed_r = 0.0f;
-// "Merkezde takilma" tespiti — son N taramada secilen sektor + max acikLik
-int wander_recent_sectors[WANDER_HISTORY_LEN];
-float wander_recent_open[WANDER_HISTORY_LEN];
-int wander_recent_count = 0;
-int wander_recent_idx = 0;
-
-// L0 acil durdurma latch'i (iki taraf da set edebilir)
+// L0 acil durdurma latch'i
 volatile bool emergency_latch = false;
 unsigned long emergency_latched_at = 0;
 
@@ -367,7 +332,7 @@ void set_motors(float linear, float angular) {
 // ═══════════════════════════════════════════════════════════════════════════════
 void safety_layer_check() {
   // Sadece "ileri" hareket niyetinde uygula.
-  bool moving_forward = (target_linear > 0.05f) || (wander_phase == WP_DRIVE);
+  bool moving_forward = target_linear > 0.05f;
   if (!moving_forward)
     return;
 
@@ -402,232 +367,10 @@ void safety_layer_release_check() {
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// L1 — OFFLINE WANDER (VFH-lite, agent kopukken çalışır)
-// pub_ranges[180] -> 16 sektör histogramı; en geniş açık sektörü hedef alır.
-// IMPROVED: IMU jiroskop ile kapali dongu donus + adaptif surus mesafesi.
-// ═══════════════════════════════════════════════════════════════════════════════
-// Wander state - IMU integral
-volatile float wander_yaw_target_deg = 0.0f; // hedef donus acisi (derece)
-volatile float wander_yaw_actual_deg = 0.0f; // entegre edilen actual donus
-unsigned long wander_yaw_last_ms = 0;
-float wander_open_distance_m = 0.0f; // secilen sektorun acikligi
-int find_best_sector_from_pub_ranges() {
-  // Her sektör boyunca min mesafe = sektörün engel mesafesidir.
-  float sector_min[VFH_NUM_SECTORS];
-  for (int s = 0; s < VFH_NUM_SECTORS; s++)
-    sector_min[s] = 1e6f;
-  for (int i = 0; i < PUBLISHED_RESOLUTION; i++) {
-    int sec = (i * VFH_NUM_SECTORS) / PUBLISHED_RESOLUTION;
-    float r = pub_ranges[i];
-    if (r > 0.05f && r < sector_min[sec])
-      sector_min[sec] = r;
-  }
-
-  // Acik sektorleri topla (engel olmayanlar)
-  int open_secs[VFH_NUM_SECTORS];
-  int open_count = 0;
-  float max_open = 0.0f;
-  int best_normal = -1;
-  float best_open_v = 0.0f;
-  for (int s = 0; s < VFH_NUM_SECTORS; s++) {
-    if (sector_min[s] >= VFH_BLOCK_THRESHOLD_M) {
-      open_secs[open_count++] = s;
-      if (sector_min[s] > max_open)
-        max_open = sector_min[s];
-      if (sector_min[s] > best_open_v) {
-        best_open_v = sector_min[s];
-        best_normal = s;
-      }
-    }
-  }
-  if (open_count == 0)
-    return -1; // tamami engel — caller 180 doner
-
-  // ─── "Merkezde takilma" tespiti (sim ile bire bir) ──────────────────
-  // Son N taramada da etrafin ayni acikligi ise — robot ortadayim, kesife
-  // ihtiyac var: rastgele sektor sec, son sektor haric
-  bool stuck_in_open_space = false;
-  if (wander_recent_count >= WANDER_HISTORY_LEN) {
-    float sum = 0.0f;
-    for (int i = 0; i < WANDER_HISTORY_LEN; i++)
-      sum += wander_recent_open[i];
-    float avg = sum / WANDER_HISTORY_LEN;
-    float var = 0.0f;
-    for (int i = 0; i < WANDER_HISTORY_LEN; i++) {
-      float d = wander_recent_open[i] - avg;
-      var += d * d;
-    }
-    var /= WANDER_HISTORY_LEN;
-    if (var < WANDER_OPEN_VARIANCE && max_open > WANDER_OPEN_MIN_M) {
-      stuck_in_open_space = true;
-    }
-  }
-
-  int chosen;
-  if (stuck_in_open_space) {
-    // Son secilen sektor haric rastgele
-    int last_sec = wander_recent_count > 0
-                       ? wander_recent_sectors[(wander_recent_idx - 1 +
-                                                WANDER_HISTORY_LEN) %
-                                               WANDER_HISTORY_LEN]
-                       : -1;
-    int candidates[VFH_NUM_SECTORS];
-    int cn = 0;
-    for (int i = 0; i < open_count; i++) {
-      if (open_secs[i] != last_sec)
-        candidates[cn++] = open_secs[i];
-    }
-    if (cn == 0) {
-      // hepsi son sektorle ayni — sadece open_secs'ten al
-      chosen = open_secs[esp_random() % open_count];
-    } else {
-      chosen = candidates[esp_random() % cn];
-    }
-    Serial.print("[WANDER] Merkez/acik alan -> rastgele sektor ");
-    Serial.println(chosen);
-  } else {
-    chosen = best_normal;
-  }
-
-  // Tarihce guncelle
-  wander_recent_sectors[wander_recent_idx] = chosen;
-  wander_recent_open[wander_recent_idx] = max_open;
-  wander_recent_idx = (wander_recent_idx + 1) % WANDER_HISTORY_LEN;
-  if (wander_recent_count < WANDER_HISTORY_LEN)
-    wander_recent_count++;
-
-  return chosen;
-}
-
-void wander_kick_off() {
-  // Tarama bittikten sonra 16 sektörden en güvenli olanı seç,
-  // IMU jiroskop ile kapali dongu donus.
-  int sec = find_best_sector_from_pub_ranges();
-  if (sec < 0) {
-    // Etrafın tamamı engelse 180° dön
-    wander_phase = WP_TURN;
-    wander_phase_started = millis();
-    wander_yaw_target_deg = 180.0f;
-    wander_yaw_actual_deg = 0.0f;
-    wander_yaw_last_ms = millis();
-    wander_open_distance_m = 0.5f;
-    wander_target_speed_l = -WANDER_TURN_SPEED * WHEEL_BASE / 2.0f;
-    wander_target_speed_r = WANDER_TURN_SPEED * WHEEL_BASE / 2.0f;
-    Serial.println("[WANDER] tamami engel, 180 don.");
-    return;
-  }
-
-  // Sektör 0..15 -> 0=ön, 4=sol, 8=arka, 12=sağ; en kısa açıdan dön.
-  int signed_sec = sec;
-  if (signed_sec >= VFH_NUM_SECTORS / 2)
-    signed_sec -= VFH_NUM_SECTORS;
-  // Sektor->derece: 360/16 = 22.5° per sector
-  float target_deg = signed_sec * (360.0f / VFH_NUM_SECTORS);
-  float w = (target_deg >= 0) ? WANDER_TURN_SPEED : -WANDER_TURN_SPEED;
-
-  // Sektorun acikligini al (adaptif surus icin)
-  float sector_min = 1e6f;
-  for (int i = 0; i < PUBLISHED_RESOLUTION; i++) {
-    int s = (i * VFH_NUM_SECTORS) / PUBLISHED_RESOLUTION;
-    if (s == sec && pub_ranges[i] > 0.05f && pub_ranges[i] < sector_min) {
-      sector_min = pub_ranges[i];
-    }
-  }
-  wander_open_distance_m = (sector_min < 100.0f) ? sector_min : 1.0f;
-
-  wander_phase = WP_TURN;
-  wander_phase_started = millis();
-  wander_yaw_target_deg = fabsf(target_deg);
-  wander_yaw_actual_deg = 0.0f;
-  wander_yaw_last_ms = millis();
-  wander_target_speed_l = -w * WHEEL_BASE / 2.0f;
-  wander_target_speed_r = w * WHEEL_BASE / 2.0f;
-  Serial.print("[WANDER] sektor=");
-  Serial.print(sec);
-  Serial.print(" hedef_deg=");
-  Serial.print(target_deg, 1);
-  Serial.print(" aciklik=");
-  Serial.print(wander_open_distance_m, 2);
-  Serial.println("m");
-}
-
-void wander_step() {
-  // Mod ya da öncelikleri devre dışıysa hareket etme.
-  if (op_mode != OP_AUTONOMOUS) {
-    wander_phase = WP_IDLE;
-    return;
-  }
-  if (emergency_latch)
-    return;
-
-  unsigned long now = millis();
-
-  switch (wander_phase) {
-  case WP_IDLE:
-    // Yeni tarama bekleniyor; tarama tamamlandıktan sonra wander_kick_off
-    // çağrılacak (publish_scan sonrası).
-    break;
-
-  case WP_TURN: {
-    // KAPALI DONGU: IMU jiroskopuyla integral edilen actual donus, hedefe
-    // ulasinca dur
-    float gyro_z_dps =
-        mpu.getGyroX(); // IMU yaw axis (firmware mounting: ROS Z = MPU X)
-    unsigned long dt_ms = now - wander_yaw_last_ms;
-    wander_yaw_last_ms = now;
-    wander_yaw_actual_deg += fabsf(gyro_z_dps) * (dt_ms / 1000.0f);
-
-    float angular =
-        (wander_target_speed_r - wander_target_speed_l) / WHEEL_BASE;
-    set_motors(0.0f, angular);
-
-    // Hedef aciya ulastiysak veya max 1.5s gectiyse dur
-    if (wander_yaw_actual_deg >= wander_yaw_target_deg ||
-        now - wander_phase_started > 1500) {
-      Serial.print("[WANDER] turn done, actual=");
-      Serial.print(wander_yaw_actual_deg, 1);
-      Serial.println("deg");
-      drive_motors_off();
-      delay(50); // motor relaxation
-      wander_phase = WP_DRIVE;
-      wander_phase_started = now;
-    }
-    break;
-  }
-
-  case WP_DRIVE: {
-    // ADAPTIF SURUS: secilen sektorun acikligi kadar surur (max 1500ms)
-    // Hizla mesafeden zaman cikar: t_ms = (mesafe / hiz) * 1000 - safety_margin
-    float drive_distance =
-        wander_open_distance_m * 0.6f; // %60 git, %40 guvenlik
-    if (drive_distance < 0.15f)
-      drive_distance = 0.15f;
-    if (drive_distance > 1.5f)
-      drive_distance = 1.5f;
-    unsigned long drive_ms =
-        (unsigned long)((drive_distance / WANDER_LINEAR_SPEED) * 1000.0f);
-    if (drive_ms > 1500)
-      drive_ms = 1500;
-
-    set_motors(WANDER_LINEAR_SPEED, 0.0f);
-    if (now - wander_phase_started > drive_ms) {
-      drive_motors_off();
-      wander_phase = WP_WAIT_SCAN;
-      wander_phase_started = now;
-    }
-    break;
-  }
-
-  case WP_WAIT_SCAN:
-    // Tarama bitince publish_scan içinde wander_kick_off tekrar çağrılır.
-    drive_motors_off();
-    break;
-  }
-}
+// Wander functions removed
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// MOTOR GÜNCELLEME — komut zaman aşımı + öncelikli mod
+// MOTOR GÜNCELLEME — komut zaman aşımı
 // ═══════════════════════════════════════════════════════════════════════════════
 void update_motors() {
   unsigned long now = millis();
@@ -637,37 +380,12 @@ void update_motors() {
     return;
   }
 
-  if (op_mode == OP_E_STOP) {
-    drive_motors_off();
-    return;
-  }
-
-  if (op_mode == OP_MANUAL) {
-    // 3 saniye komut gelmezse: motorlari durdur + AUTONOMOUS'a don
-    // (kullanici WASD birakti, navigator devralabilsin)
-    if (now - last_cmd_time > 3000) {
-      drive_motors_off();
-      op_mode = OP_AUTONOMOUS;
-      Serial.println("[MODE] MANUAL -> AUTONOMOUS (komut yok)");
-      return;
-    }
-    if (now - last_cmd_time > 500) {
-      drive_motors_off();
-      return;
-    }
-    set_motors(target_linear, target_angular);
-    return;
-  }
-
-  // OP_AUTONOMOUS: Navigator bağlıysa cmd_vel direkt uygulanır (otonom komut).
-  // Navigator bağlı değilse ve cmd_vel geldiyse de uygula (kısa süreli
-  // override).
+  // Navigator bağlıysa cmd_vel uygulanır. Komut gelmeyeli uzun süre geçtiyse dur.
   if (now - last_cmd_time < 500) {
     set_motors(target_linear, target_angular);
-    return;
+  } else {
+    drive_motors_off();
   }
-
-  // PC sessizse wander modu kontrolü zaten wander_step()'te yapılıyor
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -777,41 +495,13 @@ void publish_imu() {
   rcl_publish(&imu_pub, &imu_msg, NULL);
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// /robot_mode YAYINLAMA (1 Hz)
-// ═══════════════════════════════════════════════════════════════════════════════
-void publish_mode() {
-  const char *m = "AUTONOMOUS";
-  if (op_mode == OP_E_STOP)
-    m = "E_STOP";
-  if (op_mode == OP_MANUAL)
-    m = "MANUAL";
-  if (emergency_latch)
-    m = "SAFETY_HALT";
-  size_t n = strlen(m);
-  if (n > sizeof(mode_msg_buf) - 1)
-    n = sizeof(mode_msg_buf) - 1;
-  memcpy(mode_msg_buf, m, n);
-  mode_msg_buf[n] = '\0';
-  mode_msg.data.data = mode_msg_buf;
-  mode_msg.data.size = n;
-  mode_msg.data.capacity = sizeof(mode_msg_buf);
-  rcl_publish(&mode_pub, &mode_msg, NULL);
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// ROS2 CALLBACK'LER
-// ═══════════════════════════════════════════════════════════════════════════════
+// Mod değişimi yok - data pump. Sadece motorları uygula.
 void twist_callback(const void *msgin) {
   const geometry_msgs__msg__Twist *msg =
       (const geometry_msgs__msg__Twist *)msgin;
   target_linear = (float)msg->linear.x;
   target_angular = (float)msg->angular.z;
   last_cmd_time = millis();
-  // Mod degisikligi YOK — robot daima AUTONOMOUS, gelen cmd_vel uygulanir.
-  if (fabsf(target_linear) > 0.01f || fabsf(target_angular) > 0.01f) {
-    wander_phase = WP_IDLE;  // sadece offline wander'i durdur
-  }
 }
 
 void scan_ctrl_callback(const void *msgin) {
@@ -877,11 +567,6 @@ bool create_entities() {
           "/imu/data_raw") != RCL_RET_OK)
     return false;
 
-  if (rclc_publisher_init_default(
-          &mode_pub, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),
-          "/robot_mode") != RCL_RET_OK)
-    return false;
-
   if (rclc_subscription_init_default(
           &twist_sub, &node,
           ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
@@ -910,7 +595,6 @@ void destroy_entities() {
   rcl_subscription_fini(&scan_ctrl_sub, &node);
   rcl_publisher_fini(&scan_pub, &node);
   rcl_publisher_fini(&imu_pub, &node);
-  rcl_publisher_fini(&mode_pub, &node);
   rclc_executor_fini(&executor);
   rcl_node_fini(&node);
   rclc_support_fini(&support);
@@ -1005,7 +689,6 @@ void setup() {
     ros_state = AGENT_DISCONNECTED;
   }
 
-  op_mode = OP_AUTONOMOUS;
   Serial.println("[SENTRIO] Setup tamamlandi.");
 }
 
@@ -1036,9 +719,8 @@ void loop() {
       ros_state = AGENT_AVAILABLE;
       Serial.println("[ROS] Agent bulundu!");
     }
-    // Agent yoksa wander aktif (zaten kalıcı offline mode)
-    wander_step();
-    update_motors();
+    // Agent yoksa bekle (motorlar kapali)
+    drive_motors_off();
     break;
 
   case AGENT_AVAILABLE:
@@ -1074,8 +756,7 @@ void loop() {
 
       is_scanning = true;
       scanning_active = true;
-      op_mode = OP_AUTONOMOUS; // bağlanınca sıfırla, navigator yönlendirsin
-      wander_phase = WP_IDLE;
+      scanning_active = true;
       stepper_timer_start();
       Serial.println("[SCAN] Ilk tarama basladi.");
     } else {
@@ -1090,8 +771,9 @@ void loop() {
         Serial.println("[ROS] Agent kaybedildi! Offline mod.");
         stepper_timer_stop();
         destroy_entities();
-        op_mode = OP_AUTONOMOUS;
-        wander_phase = WP_IDLE;
+        
+        // Sadece reconnect bekleyecek, motorlar kapali
+        drive_motors_off();
         // KRITIK: is_scanning ve scanning_active'i KORUYORUZ.
         // Navigator scan_ctrl=False yayinladiysa robot duruyor olmali.
         // AGENT_DISCONNECTED gecisi tarama durumunu degistirmemeli.
@@ -1111,16 +793,10 @@ void loop() {
     }
 
     static unsigned long last_imu = 0;
-    static unsigned long last_mode = 0;
-    // 50ms = 20 Hz IMU — Cartographer extrapolation icin yeterli (UDP loss
-    // kompanze)
+    // 50ms = 20 Hz IMU — Cartographer extrapolation icin yeterli (UDP loss kompanze)
     if (now - last_imu >= 50) {
       last_imu = now;
       publish_imu();
-    }
-    if (now - last_mode >= 500) {
-      last_mode = now;
-      publish_mode();
     }
 
     update_motors();
@@ -1192,62 +868,9 @@ void loop() {
   case AGENT_DISCONNECTED: {
     led_blink(500);
 
-    // Offline mode: ESP32 kendi başına tara + L1 wander uygula
-    if (is_scanning && !inter_scan_pause) {
-      int steps_taken = 0;
-      portENTER_CRITICAL(&step_mux);
-      steps_taken = isr_step_count;
-      isr_step_count = 0;
-      portEXIT_CRITICAL(&step_mux);
-
-      if (steps_taken > 0) {
-        float range = global_last_range;
-        int prev_step = current_step;
-        current_step += step_dir * steps_taken;
-        int from_idx =
-            constrain((abs(prev_step) * NUM_SCAN_POINTS) / STEPS_PER_REV, 0,
-                      NUM_SCAN_POINTS - 1);
-        int to_idx =
-            constrain((abs(current_step) * NUM_SCAN_POINTS) / STEPS_PER_REV, 0,
-                      NUM_SCAN_POINTS - 1);
-        int lo = min(from_idx, to_idx);
-        int hi = max(from_idx, to_idx);
-        for (int i = lo; i <= hi; i++) {
-          if (range > 0.05f || raw_ranges[i] < 0.05f)
-            raw_ranges[i] = range;
-        }
-
-        bool scan_done = (step_dir > 0 && current_step >= STEPS_PER_REV) ||
-                         (step_dir < 0 && current_step <= 0);
-
-        if (scan_done) {
-          stepper_timer_stop();
-          // Offline modda publish_scan'ı çağıramayız (entity yok). Bunun
-          // yerine raw_ranges'ı pub_ranges'a kopyala ve VFH'yi besle.
-          for (int i = 0; i < PUBLISHED_RESOLUTION; i++) {
-            int src_idx = i * NUM_SCAN_POINTS / PUBLISHED_RESOLUTION;
-            pub_ranges[i] = raw_ranges[src_idx];
-          }
-          wander_kick_off(); // L1: en güvenli sektöre git
-          step_dir *= -1;
-          isr_step_dir = step_dir;
-          isr_step_count = 0;
-          for (int i = 0; i < NUM_SCAN_POINTS; i++)
-            raw_ranges[i] = 0.0f;
-          inter_scan_pause = true;
-          pause_started_at = now;
-        }
-      }
-    }
-    if (inter_scan_pause && (now - pause_started_at >= INTER_SCAN_PAUSE_MS)) {
-      inter_scan_pause = false;
-      while (tfSerial.available())
-        tfSerial.read();
-      stepper_timer_start();
-    }
-
-    // L1 wander adımları
-    wander_step();
+    // Offline mode: ESP32 hicbir sey yapmaz, motorlari kapatip sadece agent bekler
+    drive_motors_off();
+    stepper_timer_stop();
 
     // Periyodik agent reconnect denemesi
     static unsigned long last_reconnect_try = 0;

@@ -29,13 +29,10 @@ def generate_launch_description():
     pkg_carto = get_package_share_directory('sentrio_cartographer')
     carto_cfg = os.path.join(pkg_carto, 'config')
 
-    mode = LaunchConfiguration('mode')
     with_navigator = LaunchConfiguration('with_navigator')
     rosbridge_port = LaunchConfiguration('rosbridge_port')
 
     declare_args = [
-        DeclareLaunchArgument('mode', default_value='online',
-                              description='online | manual (offline ESP32 firmware\'inde calisir)'),
         DeclareLaunchArgument('with_navigator', default_value='true',
                               description='online_navigator.py calistir (frontier + A*)'),
         DeclareLaunchArgument('rosbridge_port', default_value='9090'),
