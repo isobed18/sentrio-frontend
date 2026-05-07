@@ -16,6 +16,7 @@ export default function App() {
   const [showDebug, setShowDebug] = useState(true)
   const rosRef = useRef(null)
   const cmdVelRef = useRef(null)
+  const manualOverrideRef = useRef(null)
   const reconnectTimer = useRef(null)
 
   const addLog = useCallback((message, type = 'info') => {
@@ -53,6 +54,13 @@ export default function App() {
         name: '/cmd_vel',
         messageType: 'geometry_msgs/Twist'
       })
+
+      // Setup /manual_override publisher — navigator'a WASD aktif sinyali
+      manualOverrideRef.current = new ROSLIB.Topic({
+        ros: ros,
+        name: '/manual_override',
+        messageType: 'std_msgs/Empty'
+      })
     })
 
     ros.on('error', (error) => {
@@ -64,6 +72,7 @@ export default function App() {
       setConnectionState('disconnected')
       addLog('Bağlantı kapandı. 3 saniye sonra yeniden denenecek...', 'warning')
       cmdVelRef.current = null
+      manualOverrideRef.current = null
       reconnectTimer.current = setTimeout(connectRos, 3000)
     })
   }, [addLog])
@@ -85,6 +94,10 @@ export default function App() {
       angular: { x: 0.0, y: 0.0, z: angular }
     })
     cmdVelRef.current.publish(twist)
+    // WASD aktifken navigator'a sinyal gonder — cmd_vel catismasi onlenir
+    if ((Math.abs(linear) > 0.01 || Math.abs(angular) > 0.01) && manualOverrideRef.current) {
+      manualOverrideRef.current.publish(new ROSLIB.Message({}))
+    }
   }, [])
 
   const move = useCallback((linear, angular) => {

@@ -8,7 +8,6 @@ install(DIRECTORY
   worlds
   launch
   config
-  description
   DESTINATION share/${PROJECT_NAME}
 )
 

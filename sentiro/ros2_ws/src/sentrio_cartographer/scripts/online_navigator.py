@@ -188,19 +188,9 @@ class OnlineNavigator(Node):
         self.have_odom = True
 
     def mode_cb(self, msg):
-        raw = msg.data.strip().upper()
-        # ESP32 "AUTONOMOUS" yayinlar, navigator "AUTO" bekler — normalize et
-        new_mode = "AUTO" if raw == "AUTONOMOUS" else raw
-        # ESP32 MANUAL yayinladiysa AMA navigator aktif hedef/path varsa
-        # bu MANUAL navigator'in kendi cmd_vel'inden kaynakli eski bir echo.
-        # Navigator kendi modunu degiştirmemeli — firmware tarafinda duzeltildi
-        # ama ek guvenlik olarak burada da koru.
-        if new_mode == "MANUAL" and (self.user_goal is not None or self.current_path):
-            self.get_logger().info(f'[MOD] ESP32 MANUAL echo ignorlandı (aktif hedef/path var)')
-            return
-        self.mode = new_mode
-        self.get_logger().info(f'[MOD] {self.mode}')
-        if self.mode == "AUTO" and self.state == self.STATE_COMPLETE:
+        # Manuel mod kaldirildi — robot daima AUTO. Mode topic'ini sadece
+        # COMPLETE durumundayken yeniden tarama tetiklemek icin kullaniyoruz.
+        if self.state == self.STATE_COMPLETE:
             self.state = self.STATE_SCANNING
             self.no_frontier_count = 0
             self.start_scanning()
@@ -254,47 +244,51 @@ class OnlineNavigator(Node):
 
     # ─── FSM ──────────────────────────────────────────────────────────────
     def _update_pose_from_tf(self):
-        """Cartographer'in map->base_footprint TF'inden robot dunya pozunu al.
-        TF yoksa cmd_vel + IMU ile dead-reckoning extrapolation."""
-        # Once TF dene
+        """TF degistiyse snap, degismediyse cmd_vel + IMU dead-reckoning."""
+        tf_changed = False
         try:
             t = self.tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
             new_x = t.transform.translation.x
             new_y = t.transform.translation.y
             q = t.transform.rotation
             new_yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1 - 2*(q.y*q.y + q.z*q.z))
-            # TF guncel mi? Aynı pose 3+ saniyedir geliyorsa stale, dead-reckoning kullan
+
+            # TF degisikligini ONCEKI TF degeri ile karsilastir (DR'nin ekledigi
+            # offset ile degil) — degistiyse Cartographer yeni pose hesapladi
             if (not self.have_map_tf or
-                abs(new_x - self.robot_x) > 1e-4 or
-                abs(new_y - self.robot_y) > 1e-4 or
-                abs(new_yaw - self.robot_yaw) > 1e-3):
+                abs(new_x  - getattr(self, '_tf_x',  0.0)) > 1e-5 or
+                abs(new_y  - getattr(self, '_tf_y',  0.0)) > 1e-5 or
+                abs(new_yaw - getattr(self, '_tf_yaw', 0.0)) > 1e-5):
+                tf_changed = True
+
+            self._tf_x = new_x
+            self._tf_y = new_y
+            self._tf_yaw = new_yaw
+            self.have_map_tf = True
+
+            if tf_changed:
+                # Cartographer yeni pose verdi → snap (DR drift'i sifirlanir)
                 self.robot_x = new_x
                 self.robot_y = new_y
                 self.robot_yaw = new_yaw
-                self._last_tf_update_t = time.time()
-            self.have_map_tf = True
-            self._tf_pose_x = new_x
-            self._tf_pose_y = new_y
-            self._tf_pose_yaw = new_yaw
+                self._dr_last_t = time.time()
+                return
         except (LookupException, ConnectivityException, ExtrapolationException):
             pass
 
-        # DEAD RECKONING: cmd_vel'i integre et — TF cok seyrek (scan rate 0.07Hz)
-        # gelmedigi zamanlarda smooth pozisyon takibi
+        # TF degismedi → cmd_vel'i integral et (smooth tracking)
         now = time.time()
         if not hasattr(self, '_dr_last_t') or self._dr_last_t is None:
             self._dr_last_t = now
             return
         dt = now - self._dr_last_t
         self._dr_last_t = now
-        if dt > 0.5 or dt <= 0:
-            return  # cok uzun ara → guvensiz, atla
-        # Cmd_vel'den linear/angular hiz al (suanki uygulanan)
+        if dt > 0.3 or dt <= 0:
+            return
         v = float(self.current_v)
         w = float(self.current_w)
         if abs(v) < 1e-4 and abs(w) < 1e-4:
-            return  # robot hareket etmiyor
-        # Yaw guncelle, sonra forward direction'da pozisyonu integral et
+            return  # robot duruyor — extrapolation gereksiz
         self.robot_yaw += w * dt
         self.robot_yaw = self.normalize_angle(self.robot_yaw)
         self.robot_x += v * math.cos(self.robot_yaw) * dt
@@ -323,21 +317,14 @@ class OnlineNavigator(Node):
         })
         self.state_pub.publish(state_msg)
 
-        if self.mode != "AUTO":
-            self.target_v = 0.0
-            self.target_w = 0.0
-            self._apply_velocity_smoothing()
-            self._publish_markers()
-            return
+        # Periyodik scan_ctrl resync (UDP loss / brief disconnect dayanikli)
+        if not hasattr(self, '_last_resync_t'):
+            self._last_resync_t = 0.0
+        if time.time() - self._last_resync_t > 2.0:
+            self._last_resync_t = time.time()
+            self._resync_scan_ctrl()
 
-        # Frontend WASD aktifse navigator FSM'i duraklat (cmd_vel catismasi onlenir)
-        if time.time() < self._manual_override_until:
-            self.target_v = 0.0
-            self.target_w = 0.0
-            self._apply_velocity_smoothing()
-            self._publish_markers()
-            return
-
+        # Manuel mod KALDIRILDI — daima AUTO calis
         if self.state == self.STATE_SCANNING:
             self._fsm_scanning()
         elif self.state == self.STATE_WAITING_SCAN:
@@ -620,15 +607,25 @@ class OnlineNavigator(Node):
     def start_scanning(self):
         self.scan_start_time = None
         self.scan_count = 0
+        self._desired_scan_state = True
         msg = Bool(); msg.data = True
         self.scan_ctrl_pub.publish(msg)
         self.target_v = 0.0
         self.target_w = 0.0
 
     def stop_scanning(self):
+        self._desired_scan_state = False
         msg = Bool(); msg.data = False
         self.scan_ctrl_pub.publish(msg)
         self.scan_start_time = None
+
+    def _resync_scan_ctrl(self):
+        """Periyodik olarak istenen scan durumunu yayinla. UDP/discovery
+        kayipli durumda ESP32'nin senkron kalmasini saglar."""
+        if not hasattr(self, '_desired_scan_state'):
+            return
+        msg = Bool(); msg.data = bool(self._desired_scan_state)
+        self.scan_ctrl_pub.publish(msg)
 
     # ─── Frontier ────────────────────────────────────────────────────────
     def find_best_frontier(self):

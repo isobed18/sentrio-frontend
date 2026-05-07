@@ -366,15 +366,19 @@ void set_motors(float linear, float angular) {
 // L0 — ACİL ENGEL DURDURMA (her loop adiminda çalışır)
 // ═══════════════════════════════════════════════════════════════════════════════
 void safety_layer_check() {
-  // Sadece "ileri" hareket niyetinde uygula. Olduğun yerde duruyorsan veya
-  // geri gidiyorsan tetikleme.
+  // Sadece "ileri" hareket niyetinde uygula.
   bool moving_forward = (target_linear > 0.05f) || (wander_phase == WP_DRIVE);
   if (!moving_forward)
     return;
 
-  // En son okunan TFMini mesafesi tarayıcı dönmeye devam ettiği için
-  // anlık olarak "şu an nereye bakıyorsa" değerini verir; bu yüzden
-  // birkaç ardışık örnekte sürekli yakınsa kabul ederiz.
+  // KRITIK: TFMini sabit yone bakiyorsa (motor donmuyorsa) okuma anlamsizdir.
+  // LiDAR sabit konumda kendi govdesini, kabloyu vs. gosterebilir → false alarm.
+  // Sadece motor donerken (is_scanning=true) emniyet katmani aktif olsun.
+  // Hareket sirasinda navigator zaten check_collision yapar (LaserScan ile).
+  if (!is_scanning) {
+    return;
+  }
+
   static int near_count = 0;
   if (global_last_range > 0.0f && global_last_range < SAFETY_HALT_M) {
     near_count++;
@@ -804,24 +808,28 @@ void twist_callback(const void *msgin) {
   target_linear = (float)msg->linear.x;
   target_angular = (float)msg->angular.z;
   last_cmd_time = millis();
-
+  // Mod degisikligi YOK — robot daima AUTONOMOUS, gelen cmd_vel uygulanir.
   if (fabsf(target_linear) > 0.01f || fabsf(target_angular) > 0.01f) {
-    op_mode = OP_MANUAL;
-    wander_phase = WP_IDLE;
+    wander_phase = WP_IDLE;  // sadece offline wander'i durdur
   }
 }
 
 void scan_ctrl_callback(const void *msgin) {
   const std_msgs__msg__Bool *msg = (const std_msgs__msg__Bool *)msgin;
-  scanning_active = msg->data;
+  bool requested = msg->data;
+
+  // KRITIK: Navigator periyodik resync (her 2sn) yayinliyor. Eger zaten
+  // istenen durumdaysak HICBIR SEY YAPMA — yoksa raw_ranges resetlenir,
+  // timer restart olur, scan hicbir zaman tam turu tamamlayamaz.
+  if (requested == scanning_active) {
+    return;
+  }
+
+  scanning_active = requested;
 
   if (scanning_active) {
     drive_motors_off();
-    // KABLO BOGULMA FIX: current_step, step_dir, stepPhase RESETLENMIYOR.
-    // Motor son fiziksel pozisyonundan ayni yonde devam eder. scan_done
-    // (current_step 0 ya da STEPS_PER_REV'e ulastiginda) tetiklenince
-    // dogal olarak yon ters cevrilir. Boyle olunca motor hicbir zaman
-    // 1 turdan fazla ayni yone donmez.
+    // current_step, step_dir, stepPhase RESETLENMIYOR (kablo bogulma fix).
     isr_step_count = 0;
     for (int i = 0; i < NUM_SCAN_POINTS; i++)
       raw_ranges[i] = 0.0f;
@@ -1079,26 +1087,24 @@ void loop() {
   case AGENT_CONNECTED: {
     if (millis() - connect_time > 8000) {
       if (rmw_uros_ping_agent(1000, 3) != RMW_RET_OK) {
-        Serial.println("[ROS] Agent kaybedildi! Offline wander modu aktif.");
-        // ÖNEMLİ: entity'leri yok et ama tarama mantığını ESP32 üzerinde sürdür
+        Serial.println("[ROS] Agent kaybedildi! Offline mod.");
         stepper_timer_stop();
         destroy_entities();
-        // Tarama sürmeye devam etsin (offline çalışacak)
         op_mode = OP_AUTONOMOUS;
         wander_phase = WP_IDLE;
-        is_scanning = true;
-        scanning_active = true;
-        current_step = 0;
-        step_dir = 1;
-        isr_step_dir = 1;
-        stepPhase = 0;
-        isr_step_count = 0;
-        inter_scan_pause = false;
-        for (int i = 0; i < NUM_SCAN_POINTS; i++)
-          raw_ranges[i] = 0.0f;
-        while (tfSerial.available())
-          tfSerial.read();
-        stepper_timer_start();
+        // KRITIK: is_scanning ve scanning_active'i KORUYORUZ.
+        // Navigator scan_ctrl=False yayinladiysa robot duruyor olmali.
+        // AGENT_DISCONNECTED gecisi tarama durumunu degistirmemeli.
+        // Tarama durumu son navigator komutunu yansitir; reconnect olunca
+        // navigator periyodik resync ile dogru durumu yeniden gonderir.
+        if (is_scanning) {
+          inter_scan_pause = false;
+          for (int i = 0; i < NUM_SCAN_POINTS; i++)
+            raw_ranges[i] = 0.0f;
+          while (tfSerial.available())
+            tfSerial.read();
+          stepper_timer_start();
+        }
         ros_state = AGENT_DISCONNECTED;
         break;
       }

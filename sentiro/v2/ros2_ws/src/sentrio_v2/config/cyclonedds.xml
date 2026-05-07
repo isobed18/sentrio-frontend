@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SENTRIO V2 — CycloneDDS config (WSL/Linux ic-host iletisimi)
+  ============================================================
+  V1 launch dosyasi CYCLONEDDS_URI set ETMIYORDU; default Cyclone
+  multicast ile lo arayuzu uzerinden iletisim kuruluyordu ve calisiyordu.
+  V2 launch ekledi -> bu xml daha onceden cok kisitliydi (multicast
+  kapali + sadece "localhost" peer) ve micro_ros_agent ile cartographer
+  node birbirini bulamiyordu. Sonuc: /scan ve /imu yayini agent'tan
+  cikiyor ama cartographer'a varmiyor -> TF map->base_footprint hic
+  yayinlanmiyor.
+
+  Cozum: Default davranisa donduk; multicast aktif. WSL2 lo arayuzunde
+  multicast calisir.
+
+  ONEMLI: SocketReceiveBufferSize 'min="10MB"' YAZMA — Linux kernel
+  rmem_max default 425KB civari, 10MB ZORUNLU yapilirsa nodelar
+  "rmw_create_node: failed to create domain" hatasi ile crash eder.
+  Bunun yerine 'default' kullaniyoruz (suggestion, fail degil).
+-->
+<CycloneDDS xmlns="https://cdds.io/config"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
+  <Domain id="any">
+    <General>
+      <Interfaces>
+        <NetworkInterface autodetermine="true" priority="default" multicast="default" />
+      </Interfaces>
+      <AllowMulticast>true</AllowMulticast>
+      <MaxMessageSize>65500B</MaxMessageSize>
+    </General>
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <MaxAutoParticipantIndex>32</MaxAutoParticipantIndex>
+    </Discovery>
+  </Domain>
+</CycloneDDS>
